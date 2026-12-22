@@ -1,0 +1,523 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="description" content="レシート写真を直接OCRで読み取って自動仕分けできる、スマホホーム画面対応（PWA）のシンプルな日本語家計簿アプリ。" />
+  <meta name="theme-color" content="#0f766e" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <meta name="apple-mobile-web-app-title" content="家計簿" />
+  <title>家計簿 - レシートOCR＆支出管理</title>
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <link rel="apple-touch-icon" sizes="180x180" href="./icons/apple-touch-icon.png" />
+  <link rel="icon" type="image/png" sizes="32x32" href="./icons/favicon-32.png" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Header -->
+    <header class="app-header">
+      <div class="header-top">
+        <div class="brand">
+          <div class="brand-icon">
+            <img src="./icons/icon-192.png" alt="家計簿アイコン" />
+          </div>
+          <div>
+            <h1>家計簿</h1>
+            <p>レシートOCR・支出管理</p>
+          </div>
+        </div>
+        <div class="mobile-actions">
+          <button id="btn-mobile-add" type="button" class="btn btn-secondary btn-sm">+ 入力</button>
+          <button id="btn-mobile-scan" type="button" class="btn btn-primary btn-sm">OCR読取</button>
+        </div>
+      </div>
+
+      <div class="header-controls">
+        <div class="month-switcher">
+          <button id="btn-prev-month" type="button" class="icon-btn" aria-label="前の月へ">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>
+          </button>
+          <span id="current-month-label" class="month-label tabular-nums">2026年12月</span>
+          <button id="btn-next-month" type="button" class="icon-btn" aria-label="次の月へ">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>
+          </button>
+        </div>
+        <div class="desktop-actions">
+          <button id="btn-header-add" type="button" class="btn btn-secondary">+ 手入力</button>
+          <button id="btn-header-scan" type="button" class="btn btn-primary">レシートOCR</button>
+        </div>
+      </div>
+    </header>
+
+    <!-- Desktop Navigation -->
+    <nav class="tabs-desktop" role="tablist" aria-label="メインメニュー">
+      <button type="button" role="tab" data-tab="overview" aria-selected="true" class="tab-btn">概要</button>
+      <button type="button" role="tab" data-tab="scanner" aria-selected="false" class="tab-btn">レシート読取</button>
+      <button type="button" role="tab" data-tab="history" aria-selected="false" class="tab-btn">
+        履歴 <span id="tab-history-count" class="badge-count tabular-nums">0</span>
+      </button>
+      <button type="button" role="tab" data-tab="settings" aria-selected="false" class="tab-btn">予算・設定</button>
+    </nav>
+
+    <main>
+      <!-- 1. OVERVIEW -->
+      <section id="view-overview" class="stack panel-enter">
+        <div class="kpi-grid">
+          <div class="card">
+            <div class="kpi-top">
+              <span>今月の支出</span>
+              <span id="kpi-mom-badge" class="tabular-nums"></span>
+            </div>
+            <div id="kpi-total-expense" class="kpi-value tabular-nums">¥0</div>
+            <div id="kpi-tx-count" class="kpi-sub tabular-nums">0件の支出記録</div>
+          </div>
+          <div class="card">
+            <div class="kpi-top">
+              <span>月間予算の残り</span>
+              <span id="kpi-budget-pct" class="tabular-nums">0%</span>
+            </div>
+            <div id="kpi-budget-remaining" class="kpi-value tabular-nums">¥0</div>
+            <div class="progress-track"><div id="kpi-budget-bar" class="progress-fill" style="width:0%"></div></div>
+          </div>
+          <div class="card">
+            <div class="kpi-top">
+              <span>今月の収入</span>
+              <span>収支差額</span>
+            </div>
+            <div id="kpi-total-income" class="kpi-value tabular-nums">¥0</div>
+            <div id="kpi-balance" class="kpi-sub tabular-nums">収支: ¥0</div>
+          </div>
+          <div class="card">
+            <div class="kpi-top">
+              <span>1日あたり平均</span>
+              <span id="kpi-daily-pace-label" class="tabular-nums">目安 ¥0</span>
+            </div>
+            <div id="kpi-daily-avg" class="kpi-value tabular-nums">¥0</div>
+            <div id="kpi-receipt-count" class="kpi-sub tabular-nums">レシート取込: 0件</div>
+          </div>
+        </div>
+
+        <div class="card banner">
+          <div>
+            <h2 class="section-title">レシートを撮影して直接OCR読取</h2>
+            <p>カメラまたは写真アルバムからレシートを選ぶと、日本語OCRで店名・日付・品目・税率（8%/10%）を自動読み取りします。</p>
+          </div>
+          <button id="btn-banner-scan" type="button" class="btn btn-primary">レシートを撮る・選ぶ</button>
+        </div>
+
+        <div class="grid-12">
+          <div class="card span-5 stack-sm">
+            <div class="row-between">
+              <h2 class="section-title">カテゴリ別支出</h2>
+              <span class="muted" style="font-size:12px;">クリックで絞り込み</span>
+            </div>
+            <div class="donut-wrap">
+              <div id="donut-container" class="donut-box"></div>
+              <div id="category-legend" class="legend"></div>
+            </div>
+          </div>
+          <div class="card span-7 stack-sm">
+            <div class="row-between">
+              <h2 class="section-title">日別の支出推移</h2>
+              <span class="muted" style="font-size:12px;">破線＝1日目安</span>
+            </div>
+            <div class="chart-canvas-wrap">
+              <canvas id="daily-chart-canvas"></canvas>
+              <div id="daily-chart-tooltip" class="chart-tooltip hidden"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="grid-12">
+          <div class="card span-7 stack-sm">
+            <div class="row-between">
+              <h2 class="section-title">最近の記録</h2>
+              <button id="btn-go-history" type="button" class="btn-ghost" style="border:0;">すべて見る</button>
+            </div>
+            <div id="recent-list" class="tx-list"></div>
+          </div>
+          <div class="card span-5 stack-sm">
+            <div class="row-between">
+              <h2 class="section-title">カテゴリ予算の進捗</h2>
+              <button id="btn-go-settings" type="button" class="btn-ghost" style="border:0;">予算を編集</button>
+            </div>
+            <div id="overview-budget-list" class="stack-sm"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 2. RECEIPT SCANNER (WITH REAL PHOTO OCR) -->
+      <section id="view-scanner" class="hidden stack panel-enter">
+        <div class="ocr-notice">
+          <strong>直接写真OCR対応（Tesseract.js 日本語モデル）：</strong>
+          撮影したレシート写真を端末のブラウザ内で直接文字認識します（画像は外部サーバーへ送信されません）。初回OCR時のみ日本語モデル（約10〜15MB）を自動で読み込み、2回目以降はオフラインでも動作します。
+        </div>
+
+        <div class="card stack-sm">
+          <div class="row-between">
+            <h2 class="section-title">サンプルレシートでお試し</h2>
+            <span class="muted" style="font-size:12px;">解析・仕分けの動作をすぐ確認できます</span>
+          </div>
+          <div class="sample-grid">
+            <button type="button" data-sample="seven" class="sample-btn">
+              <strong>セブン-イレブン</strong>
+              <span>軽減8%・10%混在</span>
+            </button>
+            <button type="button" data-sample="life" class="sample-btn">
+              <strong>ライフスーパー</strong>
+              <span>食費・日用品 / 外税</span>
+            </button>
+            <button type="button" data-sample="matsukiyo" class="sample-btn">
+              <strong>マツモトキヨシ</strong>
+              <span>医療・日用品 / 値引</span>
+            </button>
+            <button type="button" data-sample="starbucks" class="sample-btn">
+              <strong>スターバックス</strong>
+              <span>カフェ・外食 / 外税</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="grid-12" style="align-items:start;">
+          <!-- Left: Image & OCR runner -->
+          <div class="span-5 stack">
+            <div class="card stack-sm">
+              <div class="row-between">
+                <h2 class="section-title">1. レシート写真</h2>
+                <div style="display:flex; gap:6px;">
+                  <button id="btn-img-enhance" type="button" class="btn btn-soft btn-sm hidden">補正切替</button>
+                  <button id="btn-img-rotate" type="button" class="btn btn-soft btn-sm hidden">回転</button>
+                  <button id="btn-img-clear" type="button" class="btn btn-danger-outline btn-sm hidden">消去</button>
+                </div>
+              </div>
+
+              <div id="receipt-dropzone" class="dropzone">
+                <input id="receipt-camera-input" type="file" accept="image/*" capture="environment" class="sr-only" />
+                <input id="receipt-file-input" type="file" accept="image/*" class="sr-only" />
+                <div class="dropzone-icon">
+                  <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z"/><circle cx="12" cy="13" r="3"/></svg>
+                </div>
+                <div style="font-weight:600;">レシート写真をドロップまたは選択</div>
+                <div class="muted" style="font-size:12px; margin-top:4px;">明るく真上から撮影すると読取精度が上がります</div>
+                <div class="camera-btn-row">
+                  <button id="btn-open-camera" type="button" class="btn btn-primary btn-sm">カメラで撮影</button>
+                  <button id="btn-open-album" type="button" class="btn btn-secondary btn-sm">写真を選択</button>
+                </div>
+              </div>
+
+              <div id="receipt-preview-wrap" class="preview-wrap hidden">
+                <div class="preview-scroll">
+                  <canvas id="receipt-canvas"></canvas>
+                </div>
+                <div id="scan-overlay" class="scan-overlay hidden">
+                  <div class="scan-beam"></div>
+                  <div class="scan-status-card">
+                    <div id="ocr-status-msg" class="scan-status-text">OCRを準備しています…</div>
+                    <div class="progress-track">
+                      <div id="ocr-progress-bar" class="progress-fill" style="width:12%"></div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <button id="btn-run-ocr" type="button" class="btn btn-primary btn-block hidden">
+                この写真からOCRで読み取る
+              </button>
+              <label id="auto-ocr-wrap" style="display:flex; align-items:center; gap:6px; font-size:12px; color:var(--text-muted); cursor:pointer;">
+                <input id="chk-auto-ocr" type="checkbox" checked style="accent-color:var(--primary);" />
+                写真を選んだら自動でOCRを実行する
+              </label>
+            </div>
+
+            <div class="card stack-sm">
+              <div class="row-between">
+                <h2 class="section-title">2. 読取テキスト（編集・貼付可）</h2>
+                <button id="btn-clear-ocr-text" type="button" class="btn-ghost" style="border:0;">消去</button>
+              </div>
+              <textarea id="ocr-text-input" class="textarea" rows="7" placeholder="OCRの読み取り結果がここに入ります。誤字があれば修正して再解析できます（Googleレンズ等でコピーした文字の貼付もOK）。"></textarea>
+              <button id="btn-parse-text" type="button" class="btn btn-secondary btn-block">テキストを再解析する</button>
+            </div>
+          </div>
+
+          <!-- Right: Parsed Review -->
+          <div class="card span-7 stack">
+            <div class="row-between" style="border-bottom:1px solid var(--border); padding-bottom:12px;">
+              <div>
+                <h2 class="section-title">3. 読取結果の確認・登録</h2>
+                <div id="parse-status-text" class="muted" style="font-size:12px; margin-top:2px;">写真を選ぶかサンプルを押すと自動で入力されます。</div>
+              </div>
+              <span id="parse-confidence-badge" class="tag hidden tabular-nums"></span>
+            </div>
+
+            <div class="form-grid-2">
+              <div class="field">
+                <label for="scan-store">店舗名・支払先</label>
+                <input id="scan-store" type="text" class="input" placeholder="例: セブン-イレブン" />
+              </div>
+              <div class="field">
+                <label for="scan-date">日付</label>
+                <input id="scan-date" type="date" class="input tabular-nums" />
+              </div>
+              <div class="field">
+                <label for="scan-payment">支払方法</label>
+                <select id="scan-payment" class="select"></select>
+              </div>
+              <div class="field">
+                <label for="scan-printed-total">レシート記載の合計（税込）</label>
+                <div class="input-prefix">
+                  <span>¥</span>
+                  <input id="scan-printed-total" type="number" min="0" class="input tabular-nums" style="font-weight:700;" placeholder="0" />
+                </div>
+              </div>
+            </div>
+
+            <div class="stack-sm">
+              <div class="row-between">
+                <span class="muted" style="font-size:12px; font-weight:700;">読み取った品目</span>
+                <button id="btn-add-scan-item" type="button" class="btn-ghost" style="border:0;">+ 品目を追加</button>
+              </div>
+              <div id="scan-items-list" class="stack-sm"></div>
+              <div id="scan-items-empty" class="empty-state">品目がまだありません。写真をOCRするか「+ 品目を追加」してください。</div>
+            </div>
+
+            <div id="scan-diff-alert" class="alert-warning hidden">
+              <span id="scan-diff-msg"></span>
+              <button id="btn-fix-diff" type="button" class="btn-ghost" style="border:0;">差額を調整行として追加</button>
+            </div>
+
+            <div class="summary-box tabular-nums">
+              <div style="font-size:12px; color:var(--text-muted); display:flex; flex-wrap:wrap; gap:12px;">
+                <span>品目合計: <strong id="scan-items-sum" style="color:var(--text);">¥0</strong></span>
+                <span id="scan-tax-breakdown">8%対象: ¥0 / 10%対象: ¥0</span>
+              </div>
+              <div style="font-size:16px; font-weight:700;">登録額: <span id="scan-register-total">¥0</span></div>
+            </div>
+
+            <div class="stack-sm">
+              <div class="row-between">
+                <span class="muted" style="font-size:12px; font-weight:700;">登録方法</span>
+                <label id="attach-img-label" class="hidden" style="font-size:12px; color:var(--text-muted); display:none; align-items:center; gap:6px; cursor:pointer;">
+                  <input id="scan-attach-image" type="checkbox" checked style="accent-color:var(--primary);" />
+                  画像を履歴に添付
+                </label>
+              </div>
+              <div class="mode-grid">
+                <label class="mode-option">
+                  <input type="radio" name="reg-mode" value="category" checked />
+                  <div><strong>カテゴリ別で登録</strong><span>食費・日用品等を自動分割</span></div>
+                </label>
+                <label class="mode-option">
+                  <input type="radio" name="reg-mode" value="single" />
+                  <div><strong>合計1件で登録</strong><span>明細はメモに保存</span></div>
+                </label>
+                <label class="mode-option">
+                  <input type="radio" name="reg-mode" value="itemized" />
+                  <div><strong>品目ごとに登録</strong><span>1品ずつ個別記録</span></div>
+                </label>
+              </div>
+            </div>
+
+            <div class="row-between divider-top">
+              <span id="scan-entry-preview" class="muted tabular-nums" style="font-size:12px;">0件の支出として登録されます</span>
+              <div style="display:flex; gap:8px;">
+                <button id="btn-reset-scan" type="button" class="btn btn-soft">リセット</button>
+                <button id="btn-save-scan" type="button" class="btn btn-primary" disabled>支出を登録する</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 3. HISTORY -->
+      <section id="view-history" class="hidden stack panel-enter">
+        <div class="card stack-sm">
+          <div class="filter-bar">
+            <input id="history-search" type="search" class="input" placeholder="店名・メモ・カテゴリで検索…" style="flex:1;" />
+            <button id="btn-toggle-filters" type="button" class="btn btn-soft btn-sm filter-toggle-mobile">絞り込み条件</button>
+            <div id="history-filter-controls" class="filter-selects">
+              <select id="history-category-filter" class="select"></select>
+              <select id="history-payment-filter" class="select"></select>
+              <select id="history-type-filter" class="select">
+                <option value="all">すべて</option>
+                <option value="expense">支出のみ</option>
+                <option value="income">収入のみ</option>
+                <option value="receipt">レシート読取のみ</option>
+              </select>
+            </div>
+          </div>
+          <div class="row-between divider-top" style="font-size:12px; color:var(--text-muted);">
+            <div class="tabular-nums" style="display:flex; gap:12px; flex-wrap:wrap;">
+              <span id="history-summary-count">0件</span>
+              <span id="history-summary-expense">支出: ¥0</span>
+              <span id="history-summary-income">収入: ¥0</span>
+            </div>
+            <button id="btn-clear-filters" type="button" class="btn-ghost hidden" style="border:0;">絞り込み解除</button>
+          </div>
+        </div>
+        <div id="history-list" class="stack-sm"></div>
+      </section>
+
+      <!-- 4. SETTINGS & MOBILE INSTALL -->
+      <section id="view-settings" class="hidden stack panel-enter">
+        <div class="grid-12" style="align-items:start;">
+          <div class="card span-7 stack">
+            <div class="row-between" style="border-bottom:1px solid var(--border); padding-bottom:12px;">
+              <div>
+                <h2 class="section-title">月間予算の設定</h2>
+                <div class="muted" style="font-size:12px; margin-top:2px;">変更内容は概要の進捗バーと1日目安に反映されます。</div>
+              </div>
+              <button id="btn-save-budgets" type="button" class="btn btn-primary btn-sm">予算を保存</button>
+            </div>
+            <div class="field" style="max-width:260px;">
+              <label for="budget-total-input">全体の月間予算</label>
+              <div class="input-prefix">
+                <span>¥</span>
+                <input id="budget-total-input" type="number" min="0" step="1000" class="input tabular-nums" style="font-weight:700;" />
+              </div>
+            </div>
+            <div class="stack-sm">
+              <span class="muted" style="font-size:12px; font-weight:700;">カテゴリ別の月間予算</span>
+              <div id="category-budget-inputs" class="form-grid-2"></div>
+            </div>
+          </div>
+
+          <div class="span-5 stack">
+            <div class="card stack-sm">
+              <h2 class="section-title">スマホのホーム画面に追加</h2>
+              <button id="btn-install-pwa" type="button" class="btn btn-primary btn-block hidden">ホーム画面にインストール</button>
+              <ol class="install-steps">
+                <li><strong>iPhone (Safari)：</strong>画面下の共有ボタン →「<strong>ホーム画面に追加</strong>」</li>
+                <li><strong>Android (Chrome)：</strong>右上の「⋮」→「<strong>アプリをインストール</strong>」（または「ホーム画面に追加」）</li>
+                <li><strong>ショートカット起動：</strong>URL末尾に <code>?tab=scanner</code> を付けるとレシートOCR画面を直接開けます（iPhoneのショートカットアプリ連携に便利）。</li>
+              </ol>
+            </div>
+
+            <div class="card stack-sm">
+              <h2 class="section-title">データ書き出し・バックアップ</h2>
+              <div class="form-grid-2">
+                <button id="btn-export-csv" type="button" class="btn btn-soft btn-sm">CSV出力（今月）</button>
+                <button id="btn-export-csv-all" type="button" class="btn btn-soft btn-sm">CSV出力（全期間）</button>
+                <button id="btn-export-json" type="button" class="btn btn-secondary btn-sm">JSONバックアップ</button>
+                <label class="btn btn-secondary btn-sm" style="cursor:pointer;">
+                  JSON復元
+                  <input id="import-json-input" type="file" accept=".json,application/json" class="sr-only" />
+                </label>
+              </div>
+            </div>
+
+            <div class="card stack-sm">
+              <h2 class="section-title">初期化・サンプルデータ</h2>
+              <div style="display:flex; gap:8px; flex-wrap:wrap;">
+                <button id="btn-restore-demo" type="button" class="btn btn-soft btn-sm">サンプル復元</button>
+                <button id="btn-clear-all" type="button" class="btn btn-danger-outline btn-sm">すべて削除</button>
+              </div>
+              <div id="confirm-reset-bar" class="hidden" style="border:1px solid var(--error); border-radius:10px; padding:10px; display:flex; align-items:center; justify-content:space-between; gap:8px; font-size:12px;">
+                <span id="confirm-reset-text">本当に削除しますか？</span>
+                <div style="display:flex; gap:6px; flex-shrink:0;">
+                  <button id="btn-confirm-cancel" type="button" class="btn btn-soft btn-sm">戻る</button>
+                  <button id="btn-confirm-ok" type="button" class="btn btn-danger btn-sm">実行</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Mobile Bottom Navigation -->
+  <nav class="tabs-mobile" role="tablist" aria-label="モバイルメニュー">
+    <button type="button" role="tab" data-tab="overview" aria-selected="true" class="tab-mobile-btn">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="7" height="9" x="3" y="3" rx="1"/><rect width="7" height="5" x="14" y="3" rx="1"/><rect width="7" height="9" x="14" y="12" rx="1"/><rect width="7" height="5" x="3" y="16" rx="1"/></svg>
+      <span>概要</span>
+    </button>
+    <button type="button" role="tab" data-tab="scanner" aria-selected="false" class="tab-mobile-btn">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z"/><circle cx="12" cy="13" r="3"/></svg>
+      <span>読取</span>
+    </button>
+    <button type="button" role="tab" data-tab="history" aria-selected="false" class="tab-mobile-btn">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 6h13"/><path d="M8 12h13"/><path d="M8 18h13"/><path d="M3 6h.01"/><path d="M3 12h.01"/><path d="M3 18h.01"/></svg>
+      <span>履歴</span>
+    </button>
+    <button type="button" role="tab" data-tab="settings" aria-selected="false" class="tab-mobile-btn">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" x2="4" y1="21" y2="14"/><line x1="4" x2="4" y1="10" y2="3"/><line x1="12" x2="12" y1="21" y2="12"/><line x1="12" x2="12" y1="8" y2="3"/><line x1="20" x2="20" y1="21" y2="16"/><line x1="20" x2="20" y1="12" y2="3"/><line x1="2" x2="6" y1="14" y2="14"/><line x1="10" x2="14" y1="8" y2="8"/><line x1="18" x2="22" y1="16" y2="16"/></svg>
+      <span>設定</span>
+    </button>
+  </nav>
+
+  <!-- Create/Edit Modal -->
+  <div id="tx-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="tx-modal-title">
+    <div class="modal-panel stack">
+      <div class="row-between" style="border-bottom:1px solid var(--border); padding-bottom:12px;">
+        <h2 id="tx-modal-title" style="margin:0; font-size:16px; font-weight:700;">収支を記録</h2>
+        <button id="btn-close-tx-modal" type="button" class="icon-btn" aria-label="閉じる">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>
+        </button>
+      </div>
+      <form id="tx-form" class="stack-sm">
+        <input id="tx-id" type="hidden" />
+        <div class="segmented">
+          <button type="button" data-tx-type="expense" class="seg-btn active">支出</button>
+          <button type="button" data-tx-type="income" class="seg-btn">収入</button>
+        </div>
+        <div class="form-grid-2">
+          <div class="field">
+            <label for="tx-amount">金額（円）*</label>
+            <div class="input-prefix">
+              <span>¥</span>
+              <input id="tx-amount" type="number" required min="1" class="input tabular-nums" style="font-size:16px; font-weight:700;" placeholder="1200" />
+            </div>
+          </div>
+          <div class="field">
+            <label for="tx-date">日付 *</label>
+            <input id="tx-date" type="date" required class="input tabular-nums" />
+          </div>
+        </div>
+        <div class="field">
+          <label>カテゴリ</label>
+          <div id="tx-category-chips" class="chips"></div>
+        </div>
+        <div class="form-grid-2">
+          <div class="field">
+            <label for="tx-store">店名・内容 *</label>
+            <input id="tx-store" type="text" required class="input" placeholder="例: スーパーでの買い物" />
+          </div>
+          <div class="field">
+            <label for="tx-payment">支払方法</label>
+            <select id="tx-payment" class="select"></select>
+          </div>
+        </div>
+        <div class="field">
+          <label for="tx-memo">メモ・品目明細</label>
+          <textarea id="tx-memo" class="textarea" rows="3" style="font-family:inherit;" placeholder="購入した品目や補足メモ"></textarea>
+        </div>
+        <div id="tx-receipt-preview-box" class="hidden stack-sm">
+          <div class="row-between" style="font-size:12px;">
+            <span class="muted">添付レシート画像</span>
+            <button id="btn-remove-tx-receipt" type="button" class="btn-ghost" style="border:0; color:var(--error);">添付を外す</button>
+          </div>
+          <div class="receipt-img-box"><img id="tx-receipt-img" alt="添付レシート" /></div>
+        </div>
+        <div class="row-between divider-top">
+          <button id="btn-delete-tx" type="button" class="btn btn-danger-outline btn-sm hidden">削除</button>
+          <div style="display:flex; gap:8px; margin-left:auto;">
+            <button id="btn-cancel-tx" type="button" class="btn btn-soft">キャンセル</button>
+            <button type="submit" class="btn btn-primary">保存</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Toast -->
+  <div id="toast" class="toast hidden">
+    <span id="toast-msg" class="truncate"></span>
+    <button id="toast-action" type="button" class="btn-ghost hidden" style="border:0;"></button>
+  </div>
+
+  <script src="./app.js"></script>
+</body>
+</html>
