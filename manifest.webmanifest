@@ -1,0 +1,53 @@
+{
+  "name": "家計簿 - レシート読取＆支出管理",
+  "short_name": "家計簿",
+  "description": "レシートを読み取って支出を自動仕分けできる、オフライン対応のシンプルな日本語家計簿アプリ",
+  "lang": "ja",
+  "dir": "ltr",
+  "start_url": "./?source=pwa",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#f8fafc",
+  "theme_color": "#0f766e",
+  "icons": [
+    {
+      "src": "./icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "./icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "レシート読取",
+      "short_name": "レシート",
+      "description": "レシート読取画面を直接開きます",
+      "url": "./?tab=scanner",
+      "icons": [
+        {
+          "src": "./icons/icon-192.png",
+          "sizes": "192x192"
+        }
+      ]
+    },
+    {
+      "name": "支出を手入力",
+      "short_name": "手入力",
+      "description": "支出入力モーダルを直接開きます",
+      "url": "./?add=1",
+      "icons": [
+        {
+          "src": "./icons/icon-192.png",
+          "sizes": "192x192"
+        }
+      ]
+    }
+  ]
+}
