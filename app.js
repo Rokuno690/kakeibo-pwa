@@ -5,7 +5,11 @@
   // 1. Constants & Categories
   // ================================================================
   const STORAGE_KEY = 'kakeibo_pwa_v1';
+  const OCR_SETTINGS_KEY = 'kakeibo_pwa_ocr_settings_v1';
   const TESSERACT_CDN = 'https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js';
+  const TESSERACT_LANG_BEST = 'https://tessdata.projectnaptha.com/4.0.0_best';
+  const TESSERACT_LANG_FAST = 'https://tessdata.projectnaptha.com/4.0.0_fast';
+  const GEMINI_MODEL = 'gemini-2.5-flash';
 
   const EXPENSE_CATEGORIES = [
     { id: 'food', name: '食費', colorVar: '--chart-1', defaultBudget: 45000, icon: '🛒' },
@@ -200,8 +204,33 @@ Suica支払                ¥3,680`
     }
   }
 
+  function loadOcrSettings() {
+    try {
+      const raw = localStorage.getItem(OCR_SETTINGS_KEY);
+      if (!raw) return { engine: 'tesseract-best', geminiApiKey: '' };
+      const p = JSON.parse(raw);
+      const validEngines = ['tesseract-best', 'tesseract-fast', 'gemini'];
+      const geminiApiKey = typeof p.geminiApiKey === 'string' ? p.geminiApiKey.trim() : '';
+      const engine = validEngines.includes(p.engine)
+        ? p.engine
+        : (geminiApiKey ? 'gemini' : 'tesseract-best');
+      return { engine, geminiApiKey };
+    } catch {
+      return { engine: 'tesseract-best', geminiApiKey: '' };
+    }
+  }
+
+  function saveOcrSettings() {
+    try {
+      localStorage.setItem(OCR_SETTINGS_KEY, JSON.stringify(ocrSettings));
+    } catch {
+      // Ignore storage quota errors for settings
+    }
+  }
+
   const todayNow = new Date();
   let state = loadState();
+  let ocrSettings = loadOcrSettings();
   let currentTab = 'overview';
   let currentYear = todayNow.getFullYear();
   let currentMonth = todayNow.getMonth() + 1;
@@ -215,11 +244,13 @@ Suica支払                ¥3,680`
 
   let scanItems = [];
   let scanSourceImage = null;
-  let scanEnhanced = true;
+  let scanPreprocessMode = 'auto';
   let scanRotation = 0;
+  let scanCrop = { x: 0, y: 0, w: 1, h: 1 };
   let scanCompressedDataUrl = null;
   let chartBarRects = [];
   let ocrWorker = null;
+  let ocrWorkerModel = null;
   let ocrBusy = false;
   let deferredInstallPrompt = null;
 
@@ -280,17 +311,100 @@ Suica支払                ¥3,680`
   // ================================================================
   // 4. Japanese Receipt Parser (tuned for noisy Tesseract OCR too)
   // ================================================================
+  const STORE_FUZZY_FIXES = [
+    { re: /セ[ブプ]ン[\-\s・]?イ[レし][ブプ]ン/, name: 'セブン-イレブン' },
+    { re: /フ[アァ]ミリ[ー一]?マ[ー一]?ト/, name: 'ファミリーマート' },
+    { re: /ロ[ー一]ソン/, name: 'ローソン' },
+    { re: /ミニストップ/, name: 'ミニストップ' },
+    { re: /スタ[ー一][バパ]ックス/, name: 'スターバックス' },
+    { re: /マ[クグ]ドナルド/, name: 'マクドナルド' },
+    { re: /マツモトキヨシ/, name: 'マツモトキヨシ' },
+    { re: /ウエルシア/, name: 'ウエルシア' },
+    { re: /ダイソ[ー一]/, name: 'ダイソー' },
+    { re: /イ[オ才]ン(?:スタイル|リテール)?/, name: 'イオン' },
+    { re: /まいばすけっと/, name: 'まいばすけっと' }
+  ];
+
+  function fixOcrNumberChunk(chunk) {
+    const raw = String(chunk || '').trim();
+    if (!/\d/.test(raw)) return '';
+    // Fix common OCR digit confusions only when chunk already contains digits
+    let s = raw
+      .replace(/[Oo〇]/g, '0')
+      .replace(/[lI|｜]/g, '1')
+      .replace(/\s+/g, '');
+    // Japanese yen has no decimals: treat 1.728 as 1,728
+    s = s.replace(/^(\d{1,3})\.(\d{3})$/, '$1,$2');
+    s = s.replace(/^(\d+),(\d{3})$/, '$1,$2');
+    if (!/^\d{1,3}(?:,?\d{3})*$/.test(s)) return '';
+    return s;
+  }
+
+  function cleanJapaneseOcrLine(rawLine) {
+    const COL = '\uE000';
+    // NFKC normalizes half-width katakana, full-width digits/letters, ￥->¥, ＊->*
+    let line = String(rawLine || '')
+      .normalize('NFKC')
+      .replace(/[−―‐–—]/g, '-')
+      .replace(/[|｜\]｝}]+$/g, '')
+      .trim();
+    if (!line) return '';
+
+    // Preserve explicit column gaps (2+ spaces)
+    line = line.replace(/\s{2,}/g, COL);
+
+    // Collapse runs of Tesseract-split single Japanese chars (e.g. "イ レ プ ン" -> "イレプン")
+    // while preserving intentional spaces between multi-character Japanese words like "おにぎり 紀州南高梅"
+    const JP_CLS = '\\u3040-\\u309F\\u30A0-\\u30FF\\u4E00-\\u9FFF\\u30FC々';
+    const JP = `[${JP_CLS}]`;
+    const NOT_JP = `[^${JP_CLS}]`;
+    const jpRunRe = new RegExp(`(^|${NOT_JP})(${JP}(?: ${JP})+)(?=${NOT_JP}|$)`, 'g');
+    line = line.replace(jpRunRe, (m, pre, run) => pre + run.replace(/ /g, ''));
+    // Also attach a stray single Japanese char adjacent to a Japanese word (e.g. "食 パン" -> "食パン")
+    line = line.replace(new RegExp(`(^|${NOT_JP})(${JP}) (${JP})`, 'g'), '$1$2$3');
+    line = line.replace(new RegExp(`(${JP}) (${JP})(?=${NOT_JP}|$)`, 'g'), '$1$2');
+    // Remove spurious spaces around Japanese punctuation and hyphens between JP chars
+    line = line.replace(new RegExp(`(${JP}) - (${JP})`, 'g'), '$1-$2');
+    line = line.replace(new RegExp(`(${JP}) ([・、。()「」％%])`, 'g'), '$1$2');
+    line = line.replace(new RegExp(`([・、。()「」]) (${JP})`, 'g'), '$1$2');
+
+    // Fix currency symbol + spaced/garbled digits (e.g. "¥ 1 , 7 2 8", "\ 168", "Y 382")
+    line = line.replace(/(^|\s|\uE000|[^\dA-Za-z])([¥\\Y])\s*([0-9OoIl,\.\s]{1,12})(?=\s*(?:円|[※*軽外内T非-])?\s*(?:\uE000|$))/g, (m, pre, cur, num) => {
+      if (cur === 'Y' && pre && /[A-Za-z]/.test(pre)) return m;
+      const fixed = fixOcrNumberChunk(num);
+      return fixed ? `${pre}¥${fixed}` : m;
+    });
+
+    // Fix spaced digits at end-of-line after a column gap (e.g. "品目  1 , 2 8 0 軽")
+    line = line.replace(/(\uE000)([※*])?\s*(-|▲)?\s*([0-9OoIl,\.\s]{1,12})(\s*(?:円|[※*軽外内T非-]))?\s*$/g, (m, gap, mark, sign, num, tail) => {
+      const fixed = fixOcrNumberChunk(num);
+      return fixed ? `${gap}${mark || ''}${sign || ''}${fixed}${tail || ''}` : m;
+    });
+
+    // Fix spaces around comma in numbers anywhere on the line ("1 , 728" -> "1,728")
+    line = line.replace(/(\d)\s*,\s*(\d{3})\b/g, '$1,$2');
+
+    return line.replace(/\uE000/g, '  ').trim();
+  }
+
   function normalizeText(str) {
     return String(str || '')
-      .replace(/[！-～]/g, ch => String.fromCharCode(ch.charCodeAt(0) - 0xFEE0))
-      .replace(/　/g, ' ')
-      .replace(/￥/g, '¥')
-      .replace(/[−―‐]/g, '-')
-      .replace(/[＊]/g, '*')
-      // Fix common Tesseract OCR mistakes before yen digits: \123 or Y123 at end of line
-      .replace(/(^|\s)[\\¥Y](\d{1,3}(?:,\d{3})*(?:\s*$|\s+[※*軽外内]))/gm, '$1¥$2')
-      .replace(/[|｜\]｝}]+$/gm, '')
+      .split(/\r?\n/)
+      .map(cleanJapaneseOcrLine)
+      .join('\n')
       .trim();
+  }
+
+  function fixStoreName(raw) {
+    let s = String(raw || '').replace(/\s+/g, ' ').trim();
+    if (!s) return '';
+    for (const rule of STORE_FUZZY_FIXES) {
+      if (rule.re.test(s)) {
+        s = s.replace(rule.re, rule.name);
+        break;
+      }
+    }
+    return s;
   }
 
   function detectCategory(itemName, storeName = '') {
@@ -316,15 +430,17 @@ Suica支払                ¥3,680`
     let tax10Base = 0;
     const items = [];
 
-    // Store detection
-    for (let i = 0; i < Math.min(lines.length, 6); i++) {
-      const l = lines[i].replace(/\s+/g, ' ');
-      if (/^(TEL|FAX|〒|20\d{2}|令和|R\d|領\s*収|レジ(?:\s|#|\d|No|担当|:|$)|責No|担当|\d{2}:\d{2})/i.test(l)) continue;
-      if (/¥|\d{3,}\s*円/.test(l)) continue;
+    // Store detection (first several header lines)
+    for (let i = 0; i < Math.min(lines.length, 7); i++) {
+      const l = lines[i].replace(/\s+/g, ' ').trim();
+      if (l.length < 2) continue;
+      if (/^[\-\_=*・.。,:;\/\\]+$/.test(l)) continue;
+      if (/^(TEL|FAX|〒|20\d{2}|令和|R\d|領\s*収|レシート|お買い上げ|登録番号|T\d{13}|レジ(?:\s|#|\d|No|担当|:|$)|責No|担当|\d{2}:\d{2}|0\d{1,3}-\d{2,4})/i.test(l)) continue;
+      if (/¥|\d{3,}\s*円|\d{2,}\s*$/.test(l) && !/店$/.test(l)) continue;
       if (!store) {
-        store = l;
-        if (/店$/.test(l)) break;
-      } else if (/店$/.test(l) && store.length < 22) {
+        store = fixStoreName(l);
+        if (/店$/.test(store)) break;
+      } else if (/店$|支店$|本店$|営業所$/.test(l) && store.length < 24) {
         store = `${store} ${l}`;
         break;
       } else {
@@ -333,80 +449,53 @@ Suica支払                ¥3,680`
     }
     store = store.trim();
 
-    // Date detection
+    // Date detection with range validation
+    const validYmd = (y, m, d) => y >= 2015 && y <= 2035 && m >= 1 && m <= 12 && d >= 1 && d <= 31;
     for (const rawL of lines) {
       const l = rawL.replace(/\s+/g, '');
       let m;
       if ((m = l.match(/(20\d{2})[\/\-年\.](\d{1,2})[\/\-月\.](\d{1,2})/))) {
-        date = `${m[1]}-${pad2(Number(m[2]))}-${pad2(Number(m[3]))}`;
-        break;
+        const y = Number(m[1]), mo = Number(m[2]), d = Number(m[3]);
+        if (validYmd(y, mo, d)) { date = `${y}-${pad2(mo)}-${pad2(d)}`; break; }
       }
       if ((m = l.match(/(?:令和|R)(\d{1,2})[\/\-年\.](\d{1,2})[\/\-月\.](\d{1,2})/i))) {
-        date = `${2018 + Number(m[1])}-${pad2(Number(m[2]))}-${pad2(Number(m[3]))}`;
-        break;
+        const y = 2018 + Number(m[1]), mo = Number(m[2]), d = Number(m[3]);
+        if (validYmd(y, mo, d)) { date = `${y}-${pad2(mo)}-${pad2(d)}`; break; }
+      }
+      if ((m = l.match(/(?:^|[^\d])(\d{2})[\/\-\.](\d{1,2})[\/\-\.](\d{1,2})(?:\(|$|\d{2}:)/))) {
+        const y = 2000 + Number(m[1]), mo = Number(m[2]), d = Number(m[3]);
+        if (validYmd(y, mo, d)) { date = `${y}-${pad2(mo)}-${pad2(d)}`; break; }
       }
       if ((m = l.match(/(\d{1,2})\/(\d{1,2})\([日月火水木金土]\)/))) {
-        date = `${currentYear}-${pad2(Number(m[1]))}-${pad2(Number(m[2]))}`;
-        break;
+        const mo = Number(m[1]), d = Number(m[2]);
+        if (validYmd(currentYear, mo, d)) { date = `${currentYear}-${pad2(mo)}-${pad2(d)}`; break; }
       }
     }
 
     // Payment method detection
     const joined = lines.join(' ').replace(/\s+/g, '');
-    if (/PayPay/i.test(joined)) payment = 'PayPay';
+    if (/PayPay|ペイペイ/i.test(joined)) payment = 'PayPay';
     else if (/楽天ペイ|RakutenPay/i.test(joined)) payment = '楽天ペイ';
     else if (/d払い/i.test(joined)) payment = 'd払い';
-    else if (/Suica|PASMO|ICOCA|交通系/i.test(joined)) payment = 'Suica / 交通系IC';
-    else if (/QUICPay|iD支払/i.test(joined)) payment = 'iD / QUICPay';
-    else if (/クレジット|VISA|Master|JCB|AMEX|カード/i.test(joined)) payment = 'クレジットカード';
-    else if (/現金|お預り|お預かり/.test(joined)) payment = '現金';
+    else if (/Suica|PASMO|ICOCA|交通系|マナカ|SUGOCA/i.test(joined)) payment = 'Suica / 交通系IC';
+    else if (/QUICPay|iD支払|iD決済/i.test(joined)) payment = 'iD / QUICPay';
+    else if (/クレジット|VISA|Master|JCB|AMEX|カード決済|一括払/i.test(joined)) payment = 'クレジットカード';
+    else if (/現金|お預り|お預かり|釣銭|お釣り|おつり/.test(joined)) payment = '現金';
 
-    const skipSummaryRegex = /^(小\s*計|外\s*税|内\s*税|消\s*費\s*税|お\s*預\s*り|お預かり|お\s*釣\s*り|おつり|釣銭|現計|クレジット|PayPay|Suica|PASMO|楽天ペイ|d払い|iD|QUICPay|ポイント|残高|累計|対象額|合計点数|お買上点数|※は|＊は|軽減税率|登録番号|T\d{13}|領\s*収|TEL|〒|レジ(?:\s|#|\d|No|担当|:|$)|責No|担当)/i;
+    const skipSummaryRegex = /^(小\s*計|外\s*税|内\s*税|消\s*費\s*税|税\s*計|お\s*預\s*り|お預かり|お\s*釣\s*り|おつり|釣銭|現計|クレジット|PayPay|Suica|PASMO|ICOCA|楽天ペイ|d払い|iD|QUICPay|ポイント|残高|累計|対象額|合計点数|お買上点数|買上点数|点数|※は|＊は|\*は|軽減税率|登録番号|T\d{13}|領\s*収|レシート|TEL|FAX|〒|レジ(?:\s|#|\d|No|担当|:|$)|責No|担当|取引No|伝票|承認番号|端末番号|カード番号)/i;
+    const totalLineRegex = /^(?:合\s*計(?!\s*点数)|お買上合計|買上合計|税込合計|お会計|お支払(?:金額|計)?|ご請求(?:金額|額)|請求金額|TOTAL|クレジット計|電子マネー計)/i;
 
-    for (const line of lines) {
-      const compact = line.replace(/\s+/g, '');
-      let tm;
-      if ((tm = compact.match(/8%(?:対象額?)?[:：]?¥?([\d,]+)/))) {
-        tax8Base = Number(tm[1].replace(/,/g, ''));
-        continue;
-      }
-      if ((tm = compact.match(/10%(?:対象額?)?[:：]?¥?([\d,]+)/))) {
-        tax10Base = Number(tm[1].replace(/,/g, ''));
-        continue;
-      }
-      if (/^合\s*計(?!\s*点数)/.test(line) || /^お買上金額/.test(compact) || /^請求金額/.test(compact)) {
-        const m = line.match(/[¥]?\s*([\d,]+)\s*円?\s*$/);
-        if (m) printedTotal = Number(m[1].replace(/,/g, ''));
-        continue;
-      }
+    let pendingName = '';
+    const pushParsedItem = (rawName, rawAmt, isNegative, markStr) => {
+      let name = String(rawName || '').replace(/\s{2,}/g, ' ').replace(/[※*軽外内]\s*$/, '').trim();
+      if (!name || name === store || rawAmt === 0 || rawAmt > 999999) return false;
+      if (/^(No\.|TEL|FAX|\d{2}:\d{2}|20\d{2}|T\d{10,}|\d{8,})/i.test(name)) return false;
+      if (skipSummaryRegex.test(name)) return false;
 
-      if (skipSummaryRegex.test(line)) continue;
-      if (/^20\d{2}[\/\-年]/.test(compact)) continue;
-      if ((line.startsWith('（') && line.endsWith('）')) || (line.startsWith('(') && line.endsWith(')'))) continue;
-
-      // Support both "品目 ¥168" and no-space OCR output "品目¥168" or "品目 168 軽"
-      let itemMatch = line.match(/^(.+?)\s+([※*])?\s*(-|▲)?\s*(?:¥\s*)?([\d,]+)\s*(?:円)?\s*([※*軽外内])?\s*$/);
-      if (!itemMatch) {
-        itemMatch = line.match(/^(.+?)([※*])?(-|▲)?¥\s*([\d,]+)\s*(?:円)?\s*([※*軽外内])?\s*$/);
-      }
-      if (!itemMatch) continue;
-
-      let name = itemMatch[1].replace(/\s{2,}/g, ' ').trim();
-      const markBefore = itemMatch[2] || '';
-      const negSign = itemMatch[3] || '';
-      const rawAmount = Number(itemMatch[4].replace(/,/g, ''));
-      const markAfter = itemMatch[5] || '';
-
-      if (!name || name === store || rawAmount === 0 || rawAmount > 999999) continue;
-      if (/^(No\.|TEL|\d{2}:\d{2}|20\d{2})/i.test(name)) continue;
-
-      const amount = negSign ? -rawAmount : rawAmount;
-      const isReduced = /[※*軽]/.test(markBefore + markAfter);
-      const isOuterTax = /外/.test(markAfter);
-      name = name.replace(/[※*軽外内]\s*$/, '').trim();
-
-      const isDiscount = Boolean(negSign);
-      const category = isDiscount
+      const amount = isNegative ? -rawAmt : rawAmt;
+      const isReduced = /[※*軽]/.test(markStr);
+      const isOuterTax = /外/.test(markStr);
+      const category = isNegative
         ? (items.length ? items[items.length - 1].category : 'other')
         : detectCategory(name, store);
 
@@ -418,6 +507,83 @@ Suica支払                ¥3,680`
         taxRate: isReduced ? 8 : (isOuterTax && category === 'food' ? 8 : 10),
         taxExcluded: isOuterTax
       });
+      return true;
+    };
+
+    for (const line of lines) {
+      const compact = line.replace(/\s+/g, '');
+      let tm;
+      if ((tm = compact.match(/8%(?:対象額?)?[:：]?¥?([\d,]+)/))) {
+        tax8Base = Number(tm[1].replace(/,/g, ''));
+        pendingName = '';
+        continue;
+      }
+      if ((tm = compact.match(/10%(?:対象額?)?[:：]?¥?([\d,]+)/))) {
+        tax10Base = Number(tm[1].replace(/,/g, ''));
+        pendingName = '';
+        continue;
+      }
+      if (totalLineRegex.test(compact)) {
+        const m = line.match(/[¥]?\s*([\d,]+)\s*円?\s*$/);
+        if (m) {
+          const val = Number(m[1].replace(/,/g, ''));
+          if (val > 0 && val <= 9999999) printedTotal = val;
+        }
+        pendingName = '';
+        continue;
+      }
+
+      if (skipSummaryRegex.test(line) || skipSummaryRegex.test(compact)) { pendingName = ''; continue; }
+      if (/^20\d{2}[\/\-年\.]/.test(compact)) { pendingName = ''; continue; }
+      if (/^\d{8,}$/.test(compact)) continue; // JAN barcode
+      if ((line.startsWith('(') && line.endsWith(')')) || (line.startsWith('（') && line.endsWith('）'))) { pendingName = ''; continue; }
+
+      // Multi-line item support: price-only or qty*unit-price line paired with previous product name
+      const priceOnlyMatch = line.match(/^(?:(?:@\s*[\d,]+\s*[x×*]\s*\d+|\d+\s*(?:個|点|本|枚|袋)\s*[x×*@]?\s*[\d,]*)\s+)?([※*])?\s*(-|▲)?\s*¥?\s*([\d,]+)\s*(?:円)?\s*(-)?\s*([※*軽外内T])?\s*$/);
+      if (priceOnlyMatch && pendingName) {
+        const markBefore = priceOnlyMatch[1] || '';
+        const isNeg = Boolean(priceOnlyMatch[2] || priceOnlyMatch[4]);
+        const rawAmount = Number(priceOnlyMatch[3].replace(/,/g, ''));
+        const markAfter = priceOnlyMatch[5] || '';
+        const qtyHint = line.match(/(\d+\s*(?:個|点|本|枚|袋)|[x×]\s*\d+)/);
+        const combinedName = qtyHint ? `${pendingName} (${qtyHint[1].replace(/\s+/g, '')})` : pendingName;
+        if (pushParsedItem(combinedName, rawAmount, isNeg, markBefore + markAfter)) {
+          pendingName = '';
+          continue;
+        }
+      }
+
+      // Single-line item: "品目 ¥168", "品目¥168", "品目 168 軽", "値引 -¥200", "値引 ¥200-"
+      let itemMatch = line.match(/^(.+?)\s+([※*])?\s*(-|▲)?\s*(?:¥\s*)?([\d,]+)\s*(?:円)?\s*(-)?\s*([※*軽外内T])?\s*$/);
+      if (!itemMatch) {
+        itemMatch = line.match(/^(.+?)([※*])?(-|▲)?¥\s*([\d,]+)\s*(?:円)?\s*(-)?\s*([※*軽外内T])?\s*$/);
+      }
+
+      if (itemMatch) {
+        const namePart = itemMatch[1];
+        const markBefore = itemMatch[2] || '';
+        const isNeg = Boolean(itemMatch[3] || itemMatch[5]);
+        const rawAmount = Number(itemMatch[4].replace(/,/g, ''));
+        const markAfter = itemMatch[6] || '';
+        if (pushParsedItem(namePart, rawAmount, isNeg, markBefore + markAfter)) {
+          pendingName = '';
+          continue;
+        }
+      }
+
+      // Candidate product name line (no price on this line) for multi-line receipts
+      if (
+        line !== store &&
+        line.length >= 2 &&
+        line.length <= 40 &&
+        !/[\d,]{3,}\s*$/.test(line) &&
+        /[ぁ-んァ-ヶ亜-熙A-Za-z]/.test(line) &&
+        !/^(TEL|FAX|〒|住所|営業時間|ありがとう|またの|ご利用|ポイント)/i.test(compact)
+      ) {
+        pendingName = line;
+      } else {
+        pendingName = '';
+      }
     }
 
     const itemsSum = items.reduce((s, it) => s + it.amount, 0);
@@ -447,7 +613,7 @@ Suica支払                ¥3,680`
   }
 
   // ================================================================
-  // 5. Real In-Browser Japanese Photo OCR (Tesseract.js v5)
+  // 5. Image Preprocessing, Auto-Crop & High-Accuracy OCR Engines
   // ================================================================
   function loadTesseractScript() {
     if (window.Tesseract) return Promise.resolve(window.Tesseract);
@@ -472,14 +638,237 @@ Suica支払                ¥3,680`
     document.getElementById('ocr-progress-bar').style.width = `${Math.max(5, Math.min(100, pct))}%`;
   }
 
-  function buildOcrCanvas() {
-    if (!scanSourceImage) return null;
+  function isFullCrop(c = scanCrop) {
+    return c.x <= 0.005 && c.y <= 0.005 && c.w >= 0.99 && c.h >= 0.99;
+  }
+
+  // Separable local max (dilation) on 2D float grid
+  function dilate2D(src, w, h, radius) {
+    const tmp = new Float32Array(w * h);
+    const out = new Float32Array(w * h);
+    for (let y = 0; y < h; y++) {
+      const row = y * w;
+      for (let x = 0; x < w; x++) {
+        let m = 0;
+        const x0 = Math.max(0, x - radius), x1 = Math.min(w - 1, x + radius);
+        for (let k = x0; k <= x1; k++) {
+          const v = src[row + k];
+          if (v > m) m = v;
+        }
+        tmp[row + x] = m;
+      }
+    }
+    for (let x = 0; x < w; x++) {
+      for (let y = 0; y < h; y++) {
+        let m = 0;
+        const y0 = Math.max(0, y - radius), y1 = Math.min(h - 1, y + radius);
+        for (let k = y0; k <= y1; k++) {
+          const v = tmp[k * w + x];
+          if (v > m) m = v;
+        }
+        out[y * w + x] = m;
+      }
+    }
+    return out;
+  }
+
+  // Fast O(W*H) separable box blur using sliding sums
+  function boxBlur2D(src, w, h, radius) {
+    const tmp = new Float32Array(w * h);
+    const out = new Float32Array(w * h);
+    for (let y = 0; y < h; y++) {
+      const row = y * w;
+      let sum = 0;
+      const rEnd = Math.min(w - 1, radius);
+      for (let x = 0; x <= rEnd; x++) sum += src[row + x];
+      for (let x = 0; x < w; x++) {
+        const left = Math.max(0, x - radius);
+        const right = Math.min(w - 1, x + radius);
+        tmp[row + x] = sum / (right - left + 1);
+        if (x + radius + 1 < w) sum += src[row + x + radius + 1];
+        if (x - radius >= 0) sum -= src[row + x - radius];
+      }
+    }
+    for (let x = 0; x < w; x++) {
+      let sum = 0;
+      const bEnd = Math.min(h - 1, radius);
+      for (let y = 0; y <= bEnd; y++) sum += tmp[y * w + x];
+      for (let y = 0; y < h; y++) {
+        const top = Math.max(0, y - radius);
+        const bottom = Math.min(h - 1, y + radius);
+        out[y * w + x] = sum / (bottom - top + 1);
+        if (y + radius + 1 < h) sum += tmp[(y + radius + 1) * w + x];
+        if (y - radius >= 0) sum -= tmp[(y - radius) * w + x];
+      }
+    }
+    return out;
+  }
+
+  // Pixel-level illumination normalization + contrast / soft adaptive thresholding
+  function applyReceiptPreprocessing(canvas, mode = 'auto') {
+    if (mode === 'none') return canvas;
+    const w = canvas.width;
+    const h = canvas.height;
+    if (w < 8 || h < 8) return canvas;
+
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    const imgData = ctx.getImageData(0, 0, w, h);
+    const d = imgData.data;
+    const n = w * h;
+    const gray = new Float32Array(n);
+
+    for (let i = 0, p = 0; i < n; i++, p += 4) {
+      gray[i] = 0.299 * d[p] + 0.587 * d[p + 1] + 0.114 * d[p + 2];
+    }
+
+    // Estimate smooth uneven paper illumination on a downsampled grid (fast & mobile-safe)
+    const ds = Math.max(2, Math.min(6, Math.round(Math.min(w, h) / 220)));
+    const sw = Math.max(4, Math.ceil(w / ds));
+    const sh = Math.max(4, Math.ceil(h / ds));
+    const small = new Float32Array(sw * sh);
+    for (let sy = 0; sy < sh; sy++) {
+      const y0 = sy * ds, y1 = Math.min(h, y0 + ds);
+      for (let sx = 0; sx < sw; sx++) {
+        const x0 = sx * ds, x1 = Math.min(w, x0 + ds);
+        let maxV = 0;
+        for (let y = y0; y < y1; y++) {
+          const row = y * w;
+          for (let x = x0; x < x1; x++) {
+            const v = gray[row + x];
+            if (v > maxV) maxV = v;
+          }
+        }
+        small[sy * sw + sx] = maxV;
+      }
+    }
+
+    const rDil = Math.max(2, Math.round(Math.min(sw, sh) / 28));
+    const rBlur = Math.max(4, Math.round(Math.min(sw, sh) / 14));
+    let bgSmall = dilate2D(small, sw, sh, rDil);
+    bgSmall = boxBlur2D(bgSmall, sw, sh, rBlur);
+    bgSmall = boxBlur2D(bgSmall, sw, sh, rBlur);
+
+    // Flatten shadows & warm tint by dividing by estimated local paper brightness
+    const norm = new Float32Array(n);
+    const hist = new Uint32Array(256);
+    for (let y = 0; y < h; y++) {
+      const fy = Math.min(sh - 1.001, y / ds);
+      const sy0 = Math.floor(fy), sy1 = Math.min(sh - 1, sy0 + 1);
+      const ty = fy - sy0;
+      const row = y * w;
+      const r0 = sy0 * sw, r1 = sy1 * sw;
+      for (let x = 0; x < w; x++) {
+        const fx = Math.min(sw - 1.001, x / ds);
+        const sx0 = Math.floor(fx), sx1 = Math.min(sw - 1, sx0 + 1);
+        const tx = fx - sx0;
+        const bgTop = bgSmall[r0 + sx0] * (1 - tx) + bgSmall[r0 + sx1] * tx;
+        const bgBot = bgSmall[r1 + sx0] * (1 - tx) + bgSmall[r1 + sx1] * tx;
+        const bg = Math.max(36, bgTop * (1 - ty) + bgBot * ty);
+        const v = Math.min(255, (gray[row + x] / bg) * 255);
+        norm[row + x] = v;
+        hist[Math.min(255, Math.max(0, v | 0))]++;
+      }
+    }
+
+    // Adaptive level stretch (snap paper to pure white, darken faint thermal ink)
+    let acc = 0, pLow = 40, pHigh = 240;
+    const lowTarget = n * 0.012;
+    const highTarget = n * 0.82;
+    for (let b = 0; b < 256; b++) {
+      acc += hist[b];
+      if (acc >= lowTarget) { pLow = b; break; }
+    }
+    acc = 0;
+    for (let b = 0; b < 256; b++) {
+      acc += hist[b];
+      if (acc >= highTarget) { pHigh = b; break; }
+    }
+    pLow = Math.min(175, pLow);
+    pHigh = Math.max(pLow + 28, Math.min(246, pHigh));
+    const invRange = 1 / (pHigh - pLow);
+
+    const stretched = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      const t = Math.min(1, Math.max(0, (norm[i] - pLow) * invRange));
+      // Mild gamma > 1 darkens faint gray ink strokes while keeping white paper at 255
+      stretched[i] = Math.pow(t, 1.24) * 255;
+    }
+
+    if (mode === 'strong') {
+      // Soft-edge Sauvola local adaptive thresholding via integral images
+      const stride = w + 1;
+      const sum = new Float64Array(stride * (h + 1));
+      const sqSum = new Float64Array(stride * (h + 1));
+      for (let y = 0; y < h; y++) {
+        let rowSum = 0, rowSq = 0;
+        const srcRow = y * w;
+        const curRow = (y + 1) * stride;
+        const prevRow = y * stride;
+        for (let x = 0; x < w; x++) {
+          const v = stretched[srcRow + x];
+          rowSum += v;
+          rowSq += v * v;
+          sum[curRow + x + 1] = sum[prevRow + x + 1] + rowSum;
+          sqSum[curRow + x + 1] = sqSum[prevRow + x + 1] + rowSq;
+        }
+      }
+      const r = Math.max(10, Math.min(28, Math.round(Math.min(w, h) / 48)));
+      const k = 0.22;
+      for (let y = 0; y < h; y++) {
+        const y0 = Math.max(0, y - r), y1 = Math.min(h - 1, y + r);
+        const rTop = y0 * stride, rBot = (y1 + 1) * stride;
+        const srcRow = y * w;
+        for (let x = 0; x < w; x++) {
+          const x0 = Math.max(0, x - r), x1 = Math.min(w - 1, x + r);
+          const cnt = (x1 - x0 + 1) * (y1 - y0 + 1);
+          const s = sum[rBot + x1 + 1] - sum[rTop + x1 + 1] - sum[rBot + x0] + sum[rTop + x0];
+          const sq = sqSum[rBot + x1 + 1] - sqSum[rTop + x1 + 1] - sqSum[rBot + x0] + sqSum[rTop + x0];
+          const mean = s / cnt;
+          const std = Math.sqrt(Math.max(0, sq / cnt - mean * mean));
+          const thr = mean * (1 + k * (std / 128 - 1));
+          const v = stretched[srcRow + x];
+          // Anti-aliased soft transition (better for Tesseract LSTM than jagged hard binary)
+          const soft = v < thr - 14 ? 0 : (v > thr + 14 ? 255 : ((v - (thr - 14)) / 28) * 255);
+          const p = (srcRow + x) * 4;
+          d[p] = d[p + 1] = d[p + 2] = soft;
+          d[p + 3] = 255;
+        }
+      }
+    } else {
+      // 'auto': smooth high-contrast grayscale + mild 3x3 unsharp mask (optimal for Tesseract LSTM)
+      const amount = 0.45;
+      for (let y = 0; y < h; y++) {
+        const row = y * w;
+        for (let x = 0; x < w; x++) {
+          const i = row + x;
+          let v = stretched[i];
+          if (x > 0 && x < w - 1 && y > 0 && y < h - 1) {
+            const blur = (
+              stretched[i - w - 1] + stretched[i - w] + stretched[i - w + 1] +
+              stretched[i - 1] + v + stretched[i + 1] +
+              stretched[i + w - 1] + stretched[i + w] + stretched[i + w + 1]
+            ) / 9;
+            v = v + (v - blur) * amount;
+          }
+          const out = Math.min(255, Math.max(0, v));
+          const p = i * 4;
+          d[p] = d[p + 1] = d[p + 2] = out;
+          d[p + 3] = 255;
+        }
+      }
+    }
+
+    ctx.putImageData(imgData, 0, 0);
+    return canvas;
+  }
+
+  // Render full rotated source canvas at a given scale
+  function renderRotatedSource(maxSide) {
     const srcW = scanSourceImage.naturalWidth || scanSourceImage.width;
     const srcH = scanSourceImage.naturalHeight || scanSourceImage.height;
-    // Higher resolution for OCR clarity (cap 1600px max side for mobile memory safety)
-    const scale = Math.min(1.5, 1600 / Math.max(srcW, srcH));
-    const drawW = Math.round(srcW * scale);
-    const drawH = Math.round(srcH * scale);
+    const scale = maxSide ? Math.min(1, maxSide / Math.max(srcW, srcH)) : 1;
+    const drawW = Math.max(1, Math.round(srcW * scale));
+    const drawH = Math.max(1, Math.round(srcH * scale));
     const rotated = scanRotation % 180 !== 0;
 
     const c = document.createElement('canvas');
@@ -489,12 +878,394 @@ Suica支払                ¥3,680`
     ctx.fillStyle = '#ffffff';
     ctx.fillRect(0, 0, c.width, c.height);
     ctx.save();
-    ctx.filter = scanEnhanced ? 'grayscale(100%) contrast(155%) brightness(106%)' : 'none';
     ctx.translate(c.width / 2, c.height / 2);
     ctx.rotate((scanRotation * Math.PI) / 180);
     ctx.drawImage(scanSourceImage, -drawW / 2, -drawH / 2, drawW, drawH);
     ctx.restore();
     return c;
+  }
+
+  // Automatically detect bright receipt paper against darker/colored desk background
+  function autoDetectReceiptCrop() {
+    if (!scanSourceImage) return false;
+    const small = renderRotatedSource(280);
+    const w = small.width, h = small.height;
+    const data = small.getContext('2d').getImageData(0, 0, w, h).data;
+    const scores = new Float32Array(w * h);
+    const sorted = new Float32Array(w * h);
+
+    for (let i = 0, p = 0; i < w * h; i++, p += 4) {
+      const r = data[p], g = data[p + 1], b = data[p + 2];
+      const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+      const sat = Math.max(r, g, b) - Math.min(r, g, b);
+      // White paper has high luminance and low saturation
+      const sc = lum - 0.85 * sat;
+      scores[i] = sc;
+      sorted[i] = sc;
+    }
+    sorted.sort();
+    const p15 = sorted[Math.floor(sorted.length * 0.15)];
+    const p90 = sorted[Math.floor(sorted.length * 0.90)];
+    if (p90 - p15 < 34) return false; // Already uniform white paper / screenshot
+
+    const thr = p15 + (p90 - p15) * 0.55;
+    const colCnt = new Uint32Array(w);
+    const rowCnt = new Uint32Array(h);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        if (scores[y * w + x] >= thr) {
+          colCnt[x]++;
+          rowCnt[y]++;
+        }
+      }
+    }
+
+    let x0 = 0, x1 = w - 1, y0 = 0, y1 = h - 1;
+    const minCol = Math.max(3, h * 0.14);
+    const minRow = Math.max(3, w * 0.14);
+    while (x0 < w - 1 && colCnt[x0] < minCol) x0++;
+    while (x1 > x0 && colCnt[x1] < minCol) x1--;
+    while (y0 < h - 1 && rowCnt[y0] < minRow) y0++;
+    while (y1 > y0 && rowCnt[y1] < minRow) y1--;
+
+    const padX = Math.max(2, Math.round(w * 0.025));
+    const padY = Math.max(2, Math.round(h * 0.025));
+    const nx = Math.max(0, (x0 - padX) / w);
+    const ny = Math.max(0, (y0 - padY) / h);
+    const nw = Math.min(1 - nx, (x1 - x0 + 1 + padX * 2) / w);
+    const nh = Math.min(1 - ny, (y1 - y0 + 1 + padY * 2) / h);
+    const area = nw * nh;
+
+    if (area < 0.15 || area > 0.92 || nw < 0.2 || nh < 0.2) return false;
+    scanCrop = { x: nx, y: ny, w: nw, h: nh };
+    return true;
+  }
+
+  // Build cropped, optimally-scaled canvas for OCR (Tesseract or Gemini)
+  function buildOcrCanvas({ preprocessMode = scanPreprocessMode, padWhite = 32, targetWidth = 1550, maxPixels = 5200000 } = {}) {
+    if (!scanSourceImage) return null;
+    const srcW = scanSourceImage.naturalWidth || scanSourceImage.width;
+    const srcH = scanSourceImage.naturalHeight || scanSourceImage.height;
+    const rotated = scanRotation % 180 !== 0;
+    const rotW = rotated ? srcH : srcW;
+    const rotH = rotated ? srcW : srcH;
+
+    // Step 1: Render rotated full image safely capped so mobile canvas stays fast
+    const fullMaxSide = Math.min(3200, Math.max(rotW, rotH));
+    const rotCanvas = renderRotatedSource(fullMaxSide);
+    const rw = rotCanvas.width, rh = rotCanvas.height;
+
+    const sx = Math.round(scanCrop.x * rw);
+    const sy = Math.round(scanCrop.y * rh);
+    const sw = Math.max(16, Math.round(scanCrop.w * rw));
+    const sh = Math.max(16, Math.round(scanCrop.h * rh));
+
+    // Step 2: Compute ideal OCR scale (upscale small crops up to 2.4x so Japanese Kanji >= 32px tall)
+    let scale = Math.min(2.4, targetWidth / sw);
+    let outW = Math.max(64, Math.round(sw * scale));
+    let outH = Math.max(64, Math.round(sh * scale));
+    if (outW * outH > maxPixels) {
+      const shrink = Math.sqrt(maxPixels / (outW * outH));
+      outW = Math.max(64, Math.round(outW * shrink));
+      outH = Math.max(64, Math.round(outH * shrink));
+    }
+
+    const work = document.createElement('canvas');
+    work.width = outW;
+    work.height = outH;
+    const wctx = work.getContext('2d');
+    wctx.imageSmoothingEnabled = true;
+    wctx.imageSmoothingQuality = 'high';
+    wctx.fillStyle = '#ffffff';
+    wctx.fillRect(0, 0, outW, outH);
+    wctx.drawImage(rotCanvas, sx, sy, sw, sh, 0, 0, outW, outH);
+
+    if (preprocessMode !== 'none') {
+      applyReceiptPreprocessing(work, preprocessMode);
+    }
+
+    if (!padWhite) return work;
+
+    // Add quiet white border (improves Tesseract LSTM edge-character recognition)
+    const padded = document.createElement('canvas');
+    padded.width = outW + padWhite * 2;
+    padded.height = outH + padWhite * 2;
+    const pctx = padded.getContext('2d');
+    pctx.fillStyle = '#ffffff';
+    pctx.fillRect(0, 0, padded.width, padded.height);
+    pctx.drawImage(work, padWhite, padWhite);
+    return padded;
+  }
+
+  // Reconstruct clean receipt lines from Tesseract word bounding boxes
+  function reconstructTextFromTesseract(data) {
+    const words = Array.isArray(data?.words) ? data.words : [];
+    const valid = words.filter(w => {
+      const t = (w?.text || '').trim();
+      if (!t || !w.bbox) return false;
+      const conf = Number(w.confidence ?? 100);
+      // Drop isolated ultra-low-confidence 1-char noise except digits/currency/tax symbols
+      if (t.length === 1 && conf < 28 && !/[0-9¥￥*※軽外内\-]/.test(t)) return false;
+      return true;
+    });
+    if (!valid.length) return normalizeText(data?.text || '');
+
+    const heights = valid.map(w => Math.max(6, (w.bbox.y1 || 0) - (w.bbox.y0 || 0))).sort((a, b) => a - b);
+    const medianH = heights[Math.floor(heights.length * 0.5)] || 24;
+    const rowTol = Math.max(8, medianH * 0.56);
+
+    const sorted = [...valid].sort((a, b) => {
+      const cyA = (a.bbox.y0 + a.bbox.y1) / 2;
+      const cyB = (b.bbox.y0 + b.bbox.y1) / 2;
+      return cyA - cyB || a.bbox.x0 - b.bbox.x0;
+    });
+
+    const rows = [];
+    for (const w of sorted) {
+      const cy = (w.bbox.y0 + w.bbox.y1) / 2;
+      let targetRow = null;
+      let bestDist = Infinity;
+      for (const r of rows) {
+        const dist = Math.abs(cy - r.cy);
+        if (dist <= rowTol && dist < bestDist) {
+          bestDist = dist;
+          targetRow = r;
+        }
+      }
+      if (!targetRow) {
+        rows.push({ cy, words: [w] });
+      } else {
+        targetRow.words.push(w);
+        const n = targetRow.words.length;
+        targetRow.cy = targetRow.cy + (cy - targetRow.cy) / n;
+      }
+    }
+
+    rows.sort((a, b) => a.cy - b.cy);
+    const JP_CHAR = /[\u3040-\u309F\u30A0-\u30FF\u4E00-\u9FFF\u30FC々]/;
+
+    const lines = rows.map(r => {
+      r.words.sort((a, b) => a.bbox.x0 - b.bbox.x0);
+      let line = '';
+      for (let i = 0; i < r.words.length; i++) {
+        const cur = r.words[i];
+        const curText = cur.text.trim();
+        if (!curText) continue;
+        if (i > 0) {
+          const prev = r.words[i - 1];
+          const gap = cur.bbox.x0 - prev.bbox.x1;
+          const prevLast = line.slice(-1);
+          const curFirst = curText[0];
+          if (gap > medianH * 1.25) {
+            line += '  ';
+          } else if (JP_CHAR.test(prevLast) && JP_CHAR.test(curFirst)) {
+            line += '';
+          } else if (/[¥￥]/.test(prevLast) && /[0-9]/.test(curFirst)) {
+            line += '';
+          } else if (/[0-9,]/.test(prevLast) && /[0-9,]/.test(curFirst) && gap < medianH * 0.55) {
+            line += '';
+          } else {
+            line += ' ';
+          }
+        }
+        line += curText;
+      }
+      return cleanJapaneseOcrLine(line);
+    }).filter(Boolean);
+
+    return lines.join('\n');
+  }
+
+  async function ensureTesseractWorker(modelType) {
+    const Tesseract = await loadTesseractScript();
+    if (ocrWorker && ocrWorkerModel !== modelType) {
+      try { await ocrWorker.terminate(); } catch { /* ignore */ }
+      ocrWorker = null;
+      ocrWorkerModel = null;
+    }
+    if (!ocrWorker) {
+      const isBest = modelType !== 'tesseract-fast';
+      setOcrProgress(
+        isBest
+          ? '日本語・高精度モデルを準備中（初回のみ数秒〜十数秒かかります）…'
+          : '日本語・軽量モデルを準備中…',
+        18
+      );
+      ocrWorker = await Tesseract.createWorker('jpn', 1, {
+        langPath: isBest ? TESSERACT_LANG_BEST : TESSERACT_LANG_FAST,
+        logger: m => {
+          if (!m || !m.status) return;
+          const p = Math.round((m.progress || 0) * 100);
+          if (m.status.includes('loading language')) setOcrProgress(`日本語モデルを読込中… ${p}%`, 20 + p * 0.35);
+          else if (m.status.includes('initializing')) setOcrProgress('OCRエンジンを初期化中…', 58);
+          else if (m.status.includes('recognizing')) setOcrProgress(`文字を認識中… ${p}%`, 60 + p * 0.35);
+        }
+      });
+      ocrWorkerModel = modelType;
+    }
+    return ocrWorker;
+  }
+
+  async function runTesseractOcr(modelType) {
+    setOcrProgress('レシート画像を補正中…', 10);
+    const ocrCanvas = buildOcrCanvas({
+      preprocessMode: scanPreprocessMode,
+      padWhite: 32,
+      targetWidth: 1600,
+      maxPixels: 5200000
+    });
+
+    const worker = await ensureTesseractWorker(modelType);
+
+    setOcrProgress('レシート文字を認識中…', 60);
+    await worker.setParameters({ tessedit_pageseg_mode: '6' });
+    const res1 = await worker.recognize(ocrCanvas);
+    let bestText = reconstructTextFromTesseract(res1?.data);
+    let bestConf = Math.round(res1?.data?.confidence || 0);
+    let bestParsed = parseJapaneseReceipt(bestText);
+
+    // Auto-retry with PSM 4 (single column variable sizes) if few/no items or low confidence
+    if (bestParsed.items.length === 0 || bestConf < 55) {
+      setOcrProgress('レイアウト別モードで再認識中…', 82);
+      await worker.setParameters({ tessedit_pageseg_mode: '4' });
+      const res2 = await worker.recognize(ocrCanvas);
+      const text2 = reconstructTextFromTesseract(res2?.data);
+      const conf2 = Math.round(res2?.data?.confidence || 0);
+      const parsed2 = parseJapaneseReceipt(text2);
+
+      const score1 = bestParsed.items.length * 25 + (bestParsed.printedTotal > 0 ? 15 : 0) + bestConf * 0.4;
+      const score2 = parsed2.items.length * 25 + (parsed2.printedTotal > 0 ? 15 : 0) + conf2 * 0.4;
+      if (score2 > score1) {
+        bestText = text2;
+        bestConf = conf2;
+        bestParsed = parsed2;
+      }
+    }
+
+    return {
+      rawText: bestText,
+      parsed: bestParsed,
+      label: `オフラインOCR完了（${modelType === 'tesseract-fast' ? '軽量' : '高精度'} / 信頼度 ${bestConf}%）`
+    };
+  }
+
+  async function runGeminiOcr() {
+    const apiKey = (ocrSettings.geminiApiKey || '').trim();
+    if (!apiKey) {
+      throw new Error('Gemini APIキーが未設定です。「予算・設定」からキーを登録してください。');
+    }
+    setOcrProgress('レシート画像を準備中…', 18);
+    // Vision LLMs perform best on clean cropped color photos (no harsh binarization)
+    const colorCanvas = buildOcrCanvas({
+      preprocessMode: 'none',
+      padWhite: 0,
+      targetWidth: 1400,
+      maxPixels: 2600000
+    });
+    const base64Data = colorCanvas.toDataURL('image/jpeg', 0.86).split(',')[1];
+
+    setOcrProgress('Gemini AI でレシートを高精度解析中…', 48);
+    const validCatIds = EXPENSE_CATEGORIES.map(c => c.id);
+    const prompt = [
+      'あなたは日本のレシート読み取り専門AIです。添付のレシート画像から正確に情報を抽出し、以下のJSON形式のみを返してください。',
+      '{',
+      '  "store": "店舗名（支店名含む）",',
+      '  "date": "YYYY-MM-DD（不明なら空文字）",',
+      `  "payment": "次のいずれか: ${PAYMENT_METHODS.join(' / ')}",`,
+      '  "printedTotal": 税込合計金額の整数（不明なら0）,',
+      '  "rawText": "レシート記載内容の正確な日本語テキスト書き起こし（改行あり）",',
+      '  "items": [',
+      '    {',
+      '      "name": "品目名（値引きは値引と明記）",',
+      '      "amount": 金額の整数（値引きは負数）,',
+      `      "category": "次のIDのいずれか: ${validCatIds.join(', ')}",`,
+      '      "taxRate": 8または10（食品・飲料の軽減税率※軽*印は8、それ以外は10）',
+      '    }',
+      '  ]',
+      '}',
+      '注意: 小計・消費税合計・お預り・お釣りは items に含めないでください（ただし外税レシートで品目合計と税込合計に差がある場合は「消費税（外税）」を1行含めてよい）。数字の読み間違いがないよう、品目合計と税込合計の整合性を確認してください。'
+    ].join('\n');
+
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`;
+    const resp = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': apiKey
+      },
+      body: JSON.stringify({
+        contents: [{
+          parts: [
+            { inline_data: { mime_type: 'image/jpeg', data: base64Data } },
+            { text: prompt }
+          ]
+        }],
+        generationConfig: {
+          responseMimeType: 'application/json',
+          temperature: 0.1
+        }
+      })
+    });
+
+    setOcrProgress('解析結果を整理中…', 86);
+    if (!resp.ok) {
+      let detail = `HTTP ${resp.status}`;
+      try {
+        const errJson = await resp.json();
+        detail = errJson?.error?.message || detail;
+      } catch { /* ignore */ }
+      if (resp.status === 400 || resp.status === 403) {
+        throw new Error(`Gemini APIキーが無効または権限エラーです（${detail}）`);
+      }
+      if (resp.status === 429) {
+        throw new Error('Gemini APIの利用上限に達しました。しばらく待つかオフラインOCRをお使いください。');
+      }
+      throw new Error(`Gemini APIエラー: ${detail}`);
+    }
+
+    const json = await resp.json();
+    const textPart = json?.candidates?.[0]?.content?.parts?.find(p => typeof p.text === 'string')?.text || '';
+    const cleanedJson = textPart.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+    const data = JSON.parse(cleanedJson);
+
+    const rawText = String(data.rawText || '').trim();
+    const store = fixStoreName(data.store || '') || '名称未設定の店舗';
+    const dateOk = /^\d{4}-\d{2}-\d{2}$/.test(String(data.date || ''));
+    const date = dateOk ? data.date : todayStr();
+    const payment = PAYMENT_METHODS.includes(data.payment) ? data.payment : 'クレジットカード';
+    const printedTotal = Math.max(0, Math.round(Number(data.printedTotal) || 0));
+
+    let items = Array.isArray(data.items)
+      ? data.items
+          .map(it => {
+            const name = String(it?.name || '').trim();
+            const amount = Math.round(Number(it?.amount) || 0);
+            if (!name || amount === 0) return null;
+            const cat = validCatIds.includes(it?.category) ? it.category : detectCategory(name, store);
+            const taxRate = Number(it?.taxRate) === 8 ? 8 : 10;
+            return { id: uid('it'), name, amount, category: cat, taxRate, taxExcluded: false };
+          })
+          .filter(Boolean)
+      : [];
+
+    if (!items.length && rawText) {
+      const fallback = parseJapaneseReceipt(rawText);
+      items = fallback.items;
+    }
+
+    return {
+      rawText: rawText || items.map(i => `${i.name}  ${formatYen(i.amount)}`).join('\n'),
+      parsed: {
+        store,
+        date,
+        payment,
+        printedTotal: printedTotal || items.reduce((s, i) => s + i.amount, 0),
+        tax8Base: 0,
+        tax10Base: 0,
+        items
+      },
+      label: 'AI高精度OCR完了（Gemini）'
+    };
   }
 
   async function runPhotoOcr() {
@@ -506,45 +1277,23 @@ Suica支払                ¥3,680`
     btnOcr.disabled = true;
 
     try {
-      setOcrProgress('OCRエンジンを読込中…', 10);
-      const Tesseract = await loadTesseractScript();
+      const engine = ocrSettings.engine || 'tesseract-best';
+      const result = engine === 'gemini'
+        ? await runGeminiOcr()
+        : await runTesseractOcr(engine);
 
-      if (!ocrWorker) {
-        setOcrProgress('日本語モデルを準備中（初回のみ数秒かかります）…', 20);
-        ocrWorker = await Tesseract.createWorker('jpn', 1, {
-          logger: m => {
-            if (!m || !m.status) return;
-            const p = Math.round((m.progress || 0) * 100);
-            if (m.status.includes('loading language')) setOcrProgress(`日本語モデルを読込中… ${p}%`, 20 + p * 0.35);
-            else if (m.status.includes('initializing')) setOcrProgress('OCRエンジンを初期化中…', 60);
-            else if (m.status.includes('recognizing')) setOcrProgress(`文字を認識中… ${p}%`, 60 + p * 0.38);
-          }
-        });
-        await ocrWorker.setParameters({
-          tessedit_pageseg_mode: '6',
-          preserve_interword_spaces: '1'
-        });
-      }
+      document.getElementById('ocr-text-input').value = result.rawText;
 
-      setOcrProgress('レシート画像を解析中…', 62);
-      const ocrCanvas = buildOcrCanvas();
-      const { data } = await ocrWorker.recognize(ocrCanvas);
-      const rawText = (data?.text || '').trim();
-      const confidence = Math.round(data?.confidence || 0);
-
-      document.getElementById('ocr-text-input').value = rawText;
-
-      if (!rawText) {
-        showToast('文字を読み取れませんでした。画像を明るく撮るか回転して再試行してください。');
-        document.getElementById('parse-status-text').textContent = '文字を検出できませんでした。補正切替や回転をお試しください。';
+      if (!result.rawText && !result.parsed.items.length) {
+        showToast('文字を読み取れませんでした。切り抜き範囲・補正モード・回転を調整して再試行してください。');
+        document.getElementById('parse-status-text').textContent = '文字を検出できませんでした。切り抜きや補正モード切替をお試しください。';
       } else {
-        const parsed = parseJapaneseReceipt(rawText);
-        applyParsedReceipt(parsed, `写真OCR完了（信頼度 ${confidence}%）`);
-        showToast(`写真から ${parsed.items.length}品目を読み取りました`);
+        applyParsedReceipt(result.parsed, result.label);
+        showToast(`写真から ${result.parsed.items.length}品目を読み取りました`);
       }
     } catch (err) {
       showToast(err?.message || 'OCR処理中にエラーが発生しました。');
-      document.getElementById('parse-status-text').textContent = 'OCRに失敗しました。ネット接続を確認するか、テキストを貼り付けて解析してください。';
+      document.getElementById('parse-status-text').textContent = err?.message || 'OCRに失敗しました。';
     } finally {
       overlay.classList.add('hidden');
       btnOcr.disabled = false;
@@ -553,7 +1302,7 @@ Suica支払                ¥3,680`
   }
 
   // ================================================================
-  // 6. Thermal Sample Renderer & Preview Canvas
+  // 6. Thermal Sample Renderer, Preview Canvas & Touch Crop Box
   // ================================================================
   function renderThermalReceiptToCanvas(rawText) {
     const lines = rawText.split(/\r?\n/);
@@ -608,20 +1357,115 @@ Suica支払                ¥3,680`
     return off;
   }
 
+  function syncCropBoxUI() {
+    const box = document.getElementById('crop-box');
+    const btnReset = document.getElementById('btn-img-crop-reset');
+    if (!box) return;
+    box.style.left = `${(scanCrop.x * 100).toFixed(2)}%`;
+    box.style.top = `${(scanCrop.y * 100).toFixed(2)}%`;
+    box.style.width = `${(scanCrop.w * 100).toFixed(2)}%`;
+    box.style.height = `${(scanCrop.h * 100).toFixed(2)}%`;
+    const full = isFullCrop();
+    box.classList.toggle('full', full);
+    if (btnReset) btnReset.classList.toggle('hidden', !scanSourceImage || full);
+  }
+
+  function syncPreprocessButtons() {
+    document.querySelectorAll('#ocr-preprocess-bar [data-preprocess]').forEach(btn => {
+      btn.classList.toggle('active', btn.dataset.preprocess === scanPreprocessMode);
+    });
+  }
+
+  function syncOcrEngineUI() {
+    const sel = document.getElementById('ocr-engine-select');
+    const hint = document.getElementById('ocr-engine-hint');
+    const statusBadge = document.getElementById('gemini-key-status');
+    const keyInput = document.getElementById('gemini-api-key-input');
+    if (sel) sel.value = ocrSettings.engine || 'tesseract-best';
+    const hasKey = Boolean((ocrSettings.geminiApiKey || '').trim());
+    if (hint) hint.classList.toggle('hidden', !(ocrSettings.engine === 'gemini' && !hasKey));
+    if (statusBadge) {
+      statusBadge.textContent = hasKey ? '設定済み' : '未設定';
+      statusBadge.style.color = hasKey ? cssVar('--success') : '';
+    }
+    if (keyInput && document.activeElement !== keyInput) {
+      keyInput.value = ocrSettings.geminiApiKey || '';
+    }
+  }
+
+  function initCropInteractions() {
+    const box = document.getElementById('crop-box');
+    const stage = document.getElementById('crop-stage');
+    if (!box || !stage) return;
+
+    let dragState = null;
+    const MIN_SIZE = 0.12;
+
+    box.addEventListener('pointerdown', e => {
+      if (!scanSourceImage || ocrBusy) return;
+      const rect = stage.getBoundingClientRect();
+      if (rect.width < 10 || rect.height < 10) return;
+      const handle = e.target.closest('.crop-handle')?.dataset.handle || 'move';
+      e.preventDefault();
+      box.setPointerCapture(e.pointerId);
+      dragState = {
+        pointerId: e.pointerId,
+        handle,
+        startX: e.clientX,
+        startY: e.clientY,
+        rect,
+        orig: { ...scanCrop }
+      };
+    });
+
+    box.addEventListener('pointermove', e => {
+      if (!dragState || e.pointerId !== dragState.pointerId) return;
+      e.preventDefault();
+      const dx = (e.clientX - dragState.startX) / dragState.rect.width;
+      const dy = (e.clientY - dragState.startY) / dragState.rect.height;
+      let { x, y, w, h } = dragState.orig;
+
+      if (dragState.handle === 'move') {
+        x = Math.min(1 - w, Math.max(0, x + dx));
+        y = Math.min(1 - h, Math.max(0, y + dy));
+      } else {
+        let x0 = x, y0 = y, x1 = x + w, y1 = y + h;
+        if (dragState.handle.includes('w')) x0 = Math.min(x1 - MIN_SIZE, Math.max(0, x0 + dx));
+        if (dragState.handle.includes('e')) x1 = Math.max(x0 + MIN_SIZE, Math.min(1, x1 + dx));
+        if (dragState.handle.includes('n')) y0 = Math.min(y1 - MIN_SIZE, Math.max(0, y0 + dy));
+        if (dragState.handle.includes('s')) y1 = Math.max(y0 + MIN_SIZE, Math.min(1, y1 + dy));
+        x = x0; y = y0; w = x1 - x0; h = y1 - y0;
+      }
+
+      scanCrop = { x, y, w, h };
+      syncCropBoxUI();
+    });
+
+    const endDrag = e => {
+      if (dragState && e.pointerId === dragState.pointerId) {
+        dragState = null;
+      }
+    };
+    box.addEventListener('pointerup', endDrag);
+    box.addEventListener('pointercancel', endDrag);
+  }
+
   function drawReceiptPreview() {
     const canvas = document.getElementById('receipt-canvas');
     const wrap = document.getElementById('receipt-preview-wrap');
     const dropzone = document.getElementById('receipt-dropzone');
-    const btnEnh = document.getElementById('btn-img-enhance');
+    const btnAutoCrop = document.getElementById('btn-img-autocrop');
+    const btnCropReset = document.getElementById('btn-img-crop-reset');
     const btnRot = document.getElementById('btn-img-rotate');
     const btnClr = document.getElementById('btn-img-clear');
     const btnOcr = document.getElementById('btn-run-ocr');
+    const preBar = document.getElementById('ocr-preprocess-bar');
     const attachLbl = document.getElementById('attach-img-label');
 
     if (!scanSourceImage) {
       wrap.classList.add('hidden');
       dropzone.classList.remove('hidden');
-      [btnEnh, btnRot, btnClr, btnOcr].forEach(el => el.classList.add('hidden'));
+      [btnAutoCrop, btnCropReset, btnRot, btnClr, btnOcr, preBar].forEach(el => el && el.classList.add('hidden'));
       attachLbl.style.display = 'none';
       scanCompressedDataUrl = null;
       return;
@@ -629,26 +1473,19 @@ Suica支払                ¥3,680`
 
     dropzone.classList.add('hidden');
     wrap.classList.remove('hidden');
-    [btnEnh, btnRot, btnClr, btnOcr].forEach(el => el.classList.remove('hidden'));
+    [btnAutoCrop, btnRot, btnClr, btnOcr, preBar].forEach(el => el && el.classList.remove('hidden'));
     attachLbl.style.display = 'inline-flex';
-    btnEnh.textContent = scanEnhanced ? '補正オフ' : '補正オン';
+    syncPreprocessButtons();
 
-    const srcW = scanSourceImage.naturalWidth || scanSourceImage.width;
-    const srcH = scanSourceImage.naturalHeight || scanSourceImage.height;
-    const scale = Math.min(1, 720 / Math.max(srcW, srcH));
-    const drawW = Math.round(srcW * scale);
-    const drawH = Math.round(srcH * scale);
-    const rotated = scanRotation % 180 !== 0;
+    const preview = renderRotatedSource(680);
+    if (scanPreprocessMode !== 'none') {
+      applyReceiptPreprocessing(preview, scanPreprocessMode);
+    }
 
-    canvas.width = rotated ? drawH : drawW;
-    canvas.height = rotated ? drawW : drawH;
-    const ctx = canvas.getContext('2d');
-    ctx.save();
-    ctx.filter = scanEnhanced ? 'grayscale(100%) contrast(155%) brightness(106%)' : 'none';
-    ctx.translate(canvas.width / 2, canvas.height / 2);
-    ctx.rotate((scanRotation * Math.PI) / 180);
-    ctx.drawImage(scanSourceImage, -drawW / 2, -drawH / 2, drawW, drawH);
-    ctx.restore();
+    canvas.width = preview.width;
+    canvas.height = preview.height;
+    canvas.getContext('2d').drawImage(preview, 0, 0);
+    syncCropBoxUI();
 
     try {
       const ts = Math.min(1, 360 / canvas.width);
@@ -1065,7 +1902,8 @@ Suica支払                ¥3,680`
     scanItems = [];
     scanSourceImage = null;
     scanRotation = 0;
-    scanEnhanced = true;
+    scanPreprocessMode = 'auto';
+    scanCrop = { x: 0, y: 0, w: 1, h: 1 };
     scanCompressedDataUrl = null;
     document.getElementById('receipt-file-input').value = '';
     document.getElementById('receipt-camera-input').value = '';
@@ -1146,6 +1984,7 @@ Suica支払                ¥3,680`
           <input id="b-${c.id}" data-cat="${c.id}" type="number" min="0" step="500" class="input budget-cat-input tabular-nums" value="${Number(state.categoryBudgets[c.id] || 0)}" />
         </div>
       </div>`).join('');
+    syncOcrEngineUI();
   }
 
   // ================================================================
@@ -1217,12 +2056,14 @@ Suica支払                ¥3,680`
       img.onload = () => {
         scanSourceImage = img;
         scanRotation = 0;
-        scanEnhanced = true;
+        scanPreprocessMode = 'auto';
+        scanCrop = { x: 0, y: 0, w: 1, h: 1 };
+        autoDetectReceiptCrop();
         drawReceiptPreview();
         if (document.getElementById('chk-auto-ocr').checked) {
           runPhotoOcr();
         } else {
-          document.getElementById('parse-status-text').textContent = '画像を読み込みました。「この写真からOCRで読み取る」を押してください。';
+          document.getElementById('parse-status-text').textContent = '画像を読み込みました。必要なら四隅で切り抜いて「この写真からOCRで読み取る」を押してください。';
         }
       };
       img.src = ev.target.result;
@@ -1275,9 +2116,45 @@ Suica支払                ¥3,680`
     camIn.addEventListener('change', e => handleImageFile(e.target.files?.[0]));
     fileIn.addEventListener('change', e => handleImageFile(e.target.files?.[0]));
 
-    document.getElementById('btn-img-enhance').addEventListener('click', () => { scanEnhanced = !scanEnhanced; drawReceiptPreview(); });
-    document.getElementById('btn-img-rotate').addEventListener('click', () => { scanRotation = (scanRotation + 90) % 360; drawReceiptPreview(); });
-    document.getElementById('btn-img-clear').addEventListener('click', () => { scanSourceImage = null; camIn.value = ''; fileIn.value = ''; drawReceiptPreview(); });
+    initCropInteractions();
+
+    document.getElementById('btn-img-autocrop').addEventListener('click', () => {
+      if (!scanSourceImage) return;
+      const found = autoDetectReceiptCrop();
+      syncCropBoxUI();
+      showToast(found ? 'レシート部分を自動検出しました' : '背景との境界が見つかりませんでした（四隅を手動で調整できます）');
+    });
+    document.getElementById('btn-img-crop-reset').addEventListener('click', () => {
+      scanCrop = { x: 0, y: 0, w: 1, h: 1 };
+      syncCropBoxUI();
+    });
+    document.getElementById('btn-img-rotate').addEventListener('click', () => {
+      scanRotation = (scanRotation + 90) % 360;
+      scanCrop = { x: 0, y: 0, w: 1, h: 1 };
+      drawReceiptPreview();
+    });
+    document.getElementById('btn-img-clear').addEventListener('click', () => {
+      scanSourceImage = null;
+      scanCrop = { x: 0, y: 0, w: 1, h: 1 };
+      camIn.value = '';
+      fileIn.value = '';
+      drawReceiptPreview();
+    });
+    document.querySelectorAll('#ocr-preprocess-bar [data-preprocess]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        scanPreprocessMode = btn.dataset.preprocess || 'auto';
+        drawReceiptPreview();
+      });
+    });
+    document.getElementById('ocr-engine-select').addEventListener('change', e => {
+      ocrSettings.engine = e.target.value;
+      saveOcrSettings();
+      syncOcrEngineUI();
+    });
+    document.getElementById('btn-goto-ai-settings').addEventListener('click', () => {
+      switchTab('settings');
+      setTimeout(() => document.getElementById('gemini-api-key-input')?.focus(), 80);
+    });
     document.getElementById('btn-run-ocr').addEventListener('click', runPhotoOcr);
 
     document.querySelectorAll('.sample-btn').forEach(btn => {
@@ -1286,13 +2163,33 @@ Suica支払                ¥3,680`
         if (!sample) return;
         scanSourceImage = renderThermalReceiptToCanvas(sample.rawText);
         scanRotation = 0;
-        scanEnhanced = false;
+        scanPreprocessMode = 'none';
+        scanCrop = { x: 0, y: 0, w: 1, h: 1 };
         drawReceiptPreview();
         document.getElementById('ocr-text-input').value = sample.rawText;
         const parsed = parseJapaneseReceipt(sample.rawText);
         applyParsedReceipt(parsed, `サンプル「${sample.label}」解析完了`);
         showToast(`${parsed.store} から ${parsed.items.length}品目を抽出しました`);
       });
+    });
+
+    document.getElementById('btn-paste-ocr-text').addEventListener('click', async () => {
+      try {
+        if (!navigator.clipboard || !navigator.clipboard.readText) {
+          showToast('テキスト欄を長押しして「ペースト」してください。');
+          document.getElementById('ocr-text-input').focus();
+          return;
+        }
+        const text = (await navigator.clipboard.readText()).trim();
+        if (!text) { showToast('クリップボードにテキストがありません。'); return; }
+        document.getElementById('ocr-text-input').value = text;
+        const parsed = parseJapaneseReceipt(text);
+        applyParsedReceipt(parsed, '貼付テキスト解析完了');
+        showToast(`${parsed.items.length}品目を解析しました`);
+      } catch {
+        showToast('貼付権限が許可されていません。下のテキスト欄に手動で貼り付けてください。');
+        document.getElementById('ocr-text-input').focus();
+      }
     });
 
     document.getElementById('btn-parse-text').addEventListener('click', () => {
@@ -1331,6 +2228,23 @@ Suica支払                ¥3,680`
     });
 
     // Settings
+    document.getElementById('btn-save-gemini-key').addEventListener('click', () => {
+      const key = document.getElementById('gemini-api-key-input').value.trim();
+      if (!key) { showToast('APIキーを入力してください。'); return; }
+      ocrSettings.geminiApiKey = key;
+      ocrSettings.engine = 'gemini';
+      saveOcrSettings();
+      syncOcrEngineUI();
+      showToast('Gemini APIキーを保存し、AI高精度OCRを有効にしました');
+    });
+    document.getElementById('btn-clear-gemini-key').addEventListener('click', () => {
+      ocrSettings.geminiApiKey = '';
+      if (ocrSettings.engine === 'gemini') ocrSettings.engine = 'tesseract-best';
+      saveOcrSettings();
+      document.getElementById('gemini-api-key-input').value = '';
+      syncOcrEngineUI();
+      showToast('Gemini APIキーを削除しました');
+    });
     document.getElementById('btn-save-budgets').addEventListener('click', () => {
       state.totalBudget = Math.max(0, Number(document.getElementById('budget-total-input').value) || 0);
       document.querySelectorAll('.budget-cat-input').forEach(inp => { state.categoryBudgets[inp.dataset.cat] = Math.max(0, Number(inp.value) || 0); });
@@ -1469,6 +2383,7 @@ Suica支払                ¥3,680`
 
   // Boot & handle shortcut deep links (?tab=scanner / ?add=1)
   populateSelects();
+  syncOcrEngineUI();
   document.getElementById('scan-date').value = todayStr();
   renderScanItems();
   bindEvents();

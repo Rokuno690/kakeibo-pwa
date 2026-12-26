@@ -187,8 +187,9 @@
             <div class="card stack-sm">
               <div class="row-between">
                 <h2 class="section-title">1. レシート写真</h2>
-                <div style="display:flex; gap:6px;">
-                  <button id="btn-img-enhance" type="button" class="btn btn-soft btn-sm hidden">補正切替</button>
+                <div style="display:flex; gap:6px; flex-wrap:wrap; justify-content:flex-end;">
+                  <button id="btn-img-autocrop" type="button" class="btn btn-soft btn-sm hidden">自動切抜</button>
+                  <button id="btn-img-crop-reset" type="button" class="btn btn-soft btn-sm hidden">全範囲</button>
                   <button id="btn-img-rotate" type="button" class="btn btn-soft btn-sm hidden">回転</button>
                   <button id="btn-img-clear" type="button" class="btn btn-danger-outline btn-sm hidden">消去</button>
                 </div>
@@ -201,7 +202,7 @@
                   <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z"/><circle cx="12" cy="13" r="3"/></svg>
                 </div>
                 <div style="font-weight:600;">レシート写真をドロップまたは選択</div>
-                <div class="muted" style="font-size:12px; margin-top:4px;">明るく真上から撮影すると読取精度が上がります</div>
+                <div class="muted" style="font-size:12px; margin-top:4px;">真上から文字が画面いっぱいに写るよう撮ると高精度に読み取れます</div>
                 <div class="camera-btn-row">
                   <button id="btn-open-camera" type="button" class="btn btn-primary btn-sm">カメラで撮影</button>
                   <button id="btn-open-album" type="button" class="btn btn-secondary btn-sm">写真を選択</button>
@@ -210,8 +211,17 @@
 
               <div id="receipt-preview-wrap" class="preview-wrap hidden">
                 <div class="preview-scroll">
-                  <canvas id="receipt-canvas"></canvas>
+                  <div id="crop-stage" class="crop-stage">
+                    <canvas id="receipt-canvas"></canvas>
+                    <div id="crop-box" class="crop-box">
+                      <span class="crop-handle crop-handle-nw" data-handle="nw" aria-label="左上を調整"></span>
+                      <span class="crop-handle crop-handle-ne" data-handle="ne" aria-label="右上を調整"></span>
+                      <span class="crop-handle crop-handle-sw" data-handle="sw" aria-label="左下を調整"></span>
+                      <span class="crop-handle crop-handle-se" data-handle="se" aria-label="右下を調整"></span>
+                    </div>
+                  </div>
                 </div>
+                <div class="crop-tip">四隅をドラッグしてレシート部分だけ囲むと読取精度が大きく上がります</div>
                 <div id="scan-overlay" class="scan-overlay hidden">
                   <div class="scan-beam"></div>
                   <div class="scan-status-card">
@@ -221,6 +231,25 @@
                     </div>
                   </div>
                 </div>
+              </div>
+
+              <div id="ocr-preprocess-bar" class="seg-control hidden" role="group" aria-label="画像補正モード">
+                <button type="button" class="seg-btn active" data-preprocess="auto">自動補正</button>
+                <button type="button" class="seg-btn" data-preprocess="strong">強補正(白黒)</button>
+                <button type="button" class="seg-btn" data-preprocess="none">補正なし</button>
+              </div>
+
+              <div class="field">
+                <label for="ocr-engine-select">読取エンジン</label>
+                <select id="ocr-engine-select" class="select" style="font-size:13px; padding:7px 10px;">
+                  <option value="tesseract-best">オフラインOCR（高精度モデル・推奨）</option>
+                  <option value="tesseract-fast">オフラインOCR（軽量・高速）</option>
+                  <option value="gemini">AI高精度OCR（Gemini・要APIキー）</option>
+                </select>
+              </div>
+              <div id="ocr-engine-hint" class="ocr-notice hidden">
+                <span>AI高精度OCRを使うには「予算・設定」で無料の Gemini API キーを登録してください。</span>
+                <button id="btn-goto-ai-settings" type="button" class="btn-ghost" style="border:0; padding:2px 6px; margin-left:4px;">設定を開く →</button>
               </div>
 
               <button id="btn-run-ocr" type="button" class="btn btn-primary btn-block hidden">
@@ -235,9 +264,12 @@
             <div class="card stack-sm">
               <div class="row-between">
                 <h2 class="section-title">2. 読取テキスト（編集・貼付可）</h2>
-                <button id="btn-clear-ocr-text" type="button" class="btn-ghost" style="border:0;">消去</button>
+                <div style="display:flex; gap:6px;">
+                  <button id="btn-paste-ocr-text" type="button" class="btn-ghost" style="border:0;">貼付して解析</button>
+                  <button id="btn-clear-ocr-text" type="button" class="btn-ghost" style="border:0;">消去</button>
+                </div>
               </div>
-              <textarea id="ocr-text-input" class="textarea" rows="7" placeholder="OCRの読み取り結果がここに入ります。誤字があれば修正して再解析できます（Googleレンズ等でコピーした文字の貼付もOK）。"></textarea>
+              <textarea id="ocr-text-input" class="textarea" rows="7" placeholder="OCRの読み取り結果がここに入ります。誤字があれば修正して再解析できます（iPhone写真アプリの「テキスト認識表示」でコピーした文字を貼り付けても高精度に解析できます）。"></textarea>
               <button id="btn-parse-text" type="button" class="btn btn-secondary btn-block">テキストを再解析する</button>
             </div>
           </div>
@@ -385,6 +417,27 @@
           </div>
 
           <div class="span-5 stack">
+            <div class="card stack-sm" id="card-ocr-settings">
+              <div class="row-between">
+                <h2 class="section-title">AI高精度OCR設定（任意）</h2>
+                <span id="gemini-key-status" class="tag">未設定</span>
+              </div>
+              <p class="muted" style="font-size:12px; line-height:1.55;">
+                Google AI Studio（無料枠あり）で発行した <strong>Gemini APIキー</strong> を設定すると、シワ・影・斜め撮影のレシートでも非常に高精度に品目と金額を読み取れます。
+              </p>
+              <div class="field">
+                <label for="gemini-api-key-input">Gemini APIキー</label>
+                <input id="gemini-api-key-input" type="password" autocomplete="off" class="input" placeholder="AIza..." />
+              </div>
+              <div style="display:flex; gap:8px; flex-wrap:wrap;">
+                <button id="btn-save-gemini-key" type="button" class="btn btn-primary btn-sm">キーを保存</button>
+                <button id="btn-clear-gemini-key" type="button" class="btn btn-soft btn-sm">削除</button>
+              </div>
+              <p class="muted" style="font-size:11px; line-height:1.5;">
+                ※ キーはこの端末のブラウザ内（localStorage）のみに保存され、JSONバックアップには含まれません。未設定でもオフラインOCR（高精度モデル）を利用できます。
+              </p>
+            </div>
+
             <div class="card stack-sm">
               <h2 class="section-title">スマホのホーム画面に追加</h2>
               <button id="btn-install-pwa" type="button" class="btn btn-primary btn-block hidden">ホーム画面にインストール</button>
