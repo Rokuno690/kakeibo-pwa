@@ -1,5 +1,5 @@
-const CACHE_NAME = 'kakeibo-pwa-v2';
-const OCR_CACHE = 'kakeibo-ocr-models-v1';
+const CACHE_NAME = 'kakeibo-pwa-v3';
+const OCR_CACHE = 'kakeibo-ocr-models-v2';
 const ASSETS = [
   './',
   './index.html',
